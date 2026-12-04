@@ -305,7 +305,6 @@ fn find_ci(items: &[String], patterns: &[&str]) -> Option<String> {
     None
 }
 
-#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+#![allow(clippy::panic)]
 use usc::lyrics::{Role, Syllable, clean, syllables};
 use usc::song::{Header, render};
 use usc::tapping::{Filter, Session};
