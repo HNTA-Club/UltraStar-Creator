@@ -87,10 +87,9 @@ impl Session {
         let Some(start_ms) = self.pressed.take() else {
             return false;
         };
-        if self.pos >= self.queue.len() {
+        let Some(&syllable) = self.queue.get(self.pos) else {
             return false;
-        }
-        let syllable = self.queue[self.pos];
+        };
         self.notes.insert(
             syllable,
             Note {
@@ -109,8 +108,10 @@ impl Session {
             return 0.0;
         }
         self.pos -= 1;
-        let syllable = self.queue[self.pos];
-        let removed = self.notes.remove(&syllable);
+        let removed = self
+            .queue
+            .get(self.pos)
+            .and_then(|syllable| self.notes.remove(syllable));
         if self.pos == 0 {
             return 0.0;
         }
@@ -122,16 +123,28 @@ impl Session {
         if self.pos == 0 {
             return 0.0;
         }
-        let mut start = self.pos - 1;
-        while start > 0
-            && !(self.queue[start - 1]..self.queue[start])
-                .any(|idx| self.syllables[idx].line_end)
-        {
-            start -= 1;
-        }
+        let start = self
+            .queue
+            .windows(2)
+            .take(self.pos - 1)
+            .enumerate()
+            .rev()
+            .find_map(|(idx, pair)| {
+                let [previous, current] = pair else { return None };
+                self.syllables
+                    .iter()
+                    .take(*current)
+                    .skip(*previous)
+                    .any(|syllable| syllable.line_end)
+                    .then_some(idx + 1)
+            })
+            .unwrap_or(0);
 
-       let earliest = self.queue[start..self.pos]
+        let earliest = self
+            .queue
             .iter()
+            .take(self.pos)
+            .skip(start)
             .filter_map(|&syl_idx| self.notes.remove(&syl_idx))
             .map(|note| note.start_ms)
             .reduce(f64::min);
@@ -160,7 +173,10 @@ impl Session {
     }
 
     pub fn remaining_queue(&self) -> &[usize] {
-        &self.queue[self.pos..]
+        self.queue.get(self.pos..).unwrap_or_else(|| {
+            eprintln!("Tapping session position exceeds its queue length");
+            &[]
+        })
     }
 
     pub const fn is_pressed(&self) -> bool {
@@ -182,7 +198,11 @@ impl Session {
             }
             current_line.push(syl_idx);
             let line_ended = if let Some(&next_syl_idx) = self.queue.get(q_idx + 1) {
-                (syl_idx..next_syl_idx).any(|i| self.syllables[i].line_end)
+                self.syllables
+                    .iter()
+                    .take(next_syl_idx)
+                    .skip(syl_idx)
+                    .any(|syllable| syllable.line_end)
             } else {
                 true
             };

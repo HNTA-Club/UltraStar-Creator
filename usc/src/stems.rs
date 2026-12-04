@@ -662,22 +662,18 @@ fn fill_stereo_window(
     right_raw: &mut [f32],
 ) {
     let ch = usize::from(channels.max(1));
-    for i in 0..left_raw.len() {
-        let frame = start_frame + i;
-        let base = frame * ch;
-        if base >= samples.len() {
-            left_raw[i] = 0.0;
-            right_raw[i] = 0.0;
-            continue;
-        }
-        let left = samples[base];
-        let right = if ch == 1 {
-            left
-        } else {
-            samples.get(base + 1).copied().unwrap_or(left)
-        };
-        left_raw[i] = left;
-        right_raw[i] = right;
+    let frames = samples.chunks(ch).skip(start_frame).map(|frame| match frame {
+        [left, right, ..] => (*left, *right),
+        [left] => (*left, *left),
+        [] => (0.0, 0.0),
+    });
+    for ((left, right), (sample_left, sample_right)) in left_raw
+        .iter_mut()
+        .zip(right_raw.iter_mut())
+        .zip(frames.chain(std::iter::repeat((0.0, 0.0))))
+    {
+        *left = sample_left;
+        *right = sample_right;
     }
 }
 
@@ -764,7 +760,12 @@ fn split_file_cancellable(
 
         let out = engine::run_window_demucs(&left_raw, &right_raw)
             .map_err(|e| format!("HTDemucs inference failed: {e}"))?;
-        let (stems_count, _, t_out) = (out.shape()[0], out.shape()[1], out.shape()[2]);
+        let &[stems_count, channels_out, t_out] = out.shape() else {
+            return Err("HTDemucs output must have three dimensions".to_owned());
+        };
+        if stems_count == 0 || channels_out < 2 {
+            return Err("HTDemucs output must contain stereo stems".to_owned());
+        }
 
         if first_chunk {
             let get_idx = |key: &str, fallback: usize| -> usize {
@@ -801,13 +802,19 @@ fn split_file_cancellable(
         let copy_len = hop.min(t_out).min(n - pos);
         for s_out in &mut stem_outputs {
             for i in 0..copy_len {
+                let left = out
+                    .get((s_out.idx, 0, i))
+                    .ok_or_else(|| format!("HTDemucs output is missing stem {}", s_out.idx))?;
+                let right = out
+                    .get((s_out.idx, 1, i))
+                    .ok_or_else(|| format!("HTDemucs output is missing stem {}", s_out.idx))?;
                 s_out
                     .writer
-                    .write_sample(sample_to_i16(out[(s_out.idx, 0, i)]))
+                    .write_sample(sample_to_i16(*left))
                     .map_err(|e| e.to_string())?;
                 s_out
                     .writer
-                    .write_sample(sample_to_i16(out[(s_out.idx, 1, i)]))
+                    .write_sample(sample_to_i16(*right))
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -1321,6 +1328,19 @@ pub fn process_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_window_handles_mono_partial_frames_and_padding() {
+        let mut left = [9.0; 4];
+        let mut right = [9.0; 4];
+        fill_stereo_window(&[1.0, 2.0, 3.0], 1, 1, &mut left, &mut right);
+        assert_eq!(left, [2.0, 3.0, 0.0, 0.0]);
+        assert_eq!(right, left);
+
+        fill_stereo_window(&[1.0, 2.0, 3.0], 2, 0, &mut left, &mut right);
+        assert_eq!(left, [1.0, 3.0, 0.0, 0.0]);
+        assert_eq!(right, [2.0, 3.0, 0.0, 0.0]);
+    }
 
     #[test]
     fn derive_paths_for_video_and_audio_only() {
