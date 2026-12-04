@@ -174,27 +174,39 @@ fn run_command_cancellable(
         match child.try_wait() {
             Ok(Some(status)) => {
                 let stderr = stderr_handle.join().unwrap_or_default();
+
                 if status.success() {
                     return Ok(());
                 }
-                let tail: Vec<&str> = stderr.lines().rev().take(4).collect();
-                let summary = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
-                return Err(format!(
-                    "{step_label} failed: {}",
-                    if summary.is_empty() {
-                        "non-zero exit code"
-                    } else {
-                        &summary
-                    }
-                ));
+
+                let summary = stderr
+                    .lines()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+
+                let message = if summary.is_empty() {
+                    "non-zero exit code".to_string()
+                } else {
+                    summary
+                };
+
+                return Err(format!("{step_label} failed: {message}"));
             }
-            Ok(None) => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
+
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+
+            Err(error) => {
                 let _ = child.kill();
                 let _ = stderr_handle.join();
-                return Err(format!("{step_label}: error waiting on process: {e}"));
+
+                return Err(format!(
+                    "{step_label}: error waiting on process: {error}"
+                ));
             }
         }
     }
@@ -312,9 +324,11 @@ pub fn has_video_stream(media_path: &Path) -> bool {
     if !media_path.is_file() {
         return false;
     }
-    if let Some(false) = is_video_extension(media_path) {
+
+    if  is_video_extension(media_path) == Some(false) {
         return false;
     }
+
     if let Some(ffprobe) = get_ffprobe_path() {
         let mut cmd = Command::new(ffprobe);
         configure_no_window(&mut cmd);
@@ -648,22 +662,18 @@ fn fill_stereo_window(
     right_raw: &mut [f32],
 ) {
     let ch = usize::from(channels.max(1));
-    for i in 0..left_raw.len() {
-        let frame = start_frame + i;
-        let base = frame * ch;
-        if base >= samples.len() {
-            left_raw[i] = 0.0;
-            right_raw[i] = 0.0;
-            continue;
-        }
-        let left = samples[base];
-        let right = if ch == 1 {
-            left
-        } else {
-            samples.get(base + 1).copied().unwrap_or(left)
-        };
-        left_raw[i] = left;
-        right_raw[i] = right;
+    let frames = samples.chunks(ch).skip(start_frame).map(|frame| match frame {
+        [left, right, ..] => (*left, *right),
+        [left] => (*left, *left),
+        [] => (0.0, 0.0),
+    });
+    for ((left, right), (sample_left, sample_right)) in left_raw
+        .iter_mut()
+        .zip(right_raw.iter_mut())
+        .zip(frames.chain(std::iter::repeat((0.0, 0.0))))
+    {
+        *left = sample_left;
+        *right = sample_right;
     }
 }
 
@@ -750,14 +760,19 @@ fn split_file_cancellable(
 
         let out = engine::run_window_demucs(&left_raw, &right_raw)
             .map_err(|e| format!("HTDemucs inference failed: {e}"))?;
-        let (stems_count, _, t_out) = (out.shape()[0], out.shape()[1], out.shape()[2]);
+        let &[stems_count, channels_out, t_out] = out.shape() else {
+            return Err("HTDemucs output must have three dimensions".to_owned());
+        };
+        if stems_count == 0 || channels_out < 2 {
+            return Err("HTDemucs output must contain stereo stems".to_owned());
+        }
 
         if first_chunk {
             let get_idx = |key: &str, fallback: usize| -> usize {
                 name_idx
                     .get(key)
                     .copied()
-                    .unwrap_or(fallback.min(stems_count.saturating_sub(1)))
+                    .unwrap_or_else(|| fallback.min(stems_count.saturating_sub(1)))
             };
             stem_outputs = vec![
                 StemOut {
@@ -787,20 +802,26 @@ fn split_file_cancellable(
         let copy_len = hop.min(t_out).min(n - pos);
         for s_out in &mut stem_outputs {
             for i in 0..copy_len {
+                let left = out
+                    .get((s_out.idx, 0, i))
+                    .ok_or_else(|| format!("HTDemucs output is missing stem {}", s_out.idx))?;
+                let right = out
+                    .get((s_out.idx, 1, i))
+                    .ok_or_else(|| format!("HTDemucs output is missing stem {}", s_out.idx))?;
                 s_out
                     .writer
-                    .write_sample(sample_to_i16(out[(s_out.idx, 0, i)]))
+                    .write_sample(sample_to_i16(*left))
                     .map_err(|e| e.to_string())?;
                 s_out
                     .writer
-                    .write_sample(sample_to_i16(out[(s_out.idx, 1, i)]))
+                    .write_sample(sample_to_i16(*right))
                     .map_err(|e| e.to_string())?;
             }
         }
 
         chunk_done += 1;
         let pct = chunk_done as f32 / total_chunks as f32 * 100.0;
-        let frac = 0.25 + (pct / 100.0) * 0.55;
+        let frac = (pct / 100.0).mul_add(0.55, 0.25);
         send_progress(
             tx,
             frac,
@@ -1201,7 +1222,7 @@ pub fn process_media(
                         let pct = downloaded as f32 / total as f32;
                         send_progress(
                             &tx_dl,
-                            0.10 + pct * 0.15,
+                            pct.mul_add(0.15, 0.10),
                             format!(
                                 "Downloading HTDemucs model ({:.1} / {:.1} MB)…",
                                 downloaded as f64 / 1_048_576.0,
@@ -1307,6 +1328,19 @@ pub fn process_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_window_handles_mono_partial_frames_and_padding() {
+        let mut left = [9.0; 4];
+        let mut right = [9.0; 4];
+        fill_stereo_window(&[1.0, 2.0, 3.0], 1, 1, &mut left, &mut right);
+        assert_eq!(left, [2.0, 3.0, 0.0, 0.0]);
+        assert_eq!(right, left);
+
+        fill_stereo_window(&[1.0, 2.0, 3.0], 2, 0, &mut left, &mut right);
+        assert_eq!(left, [1.0, 3.0, 0.0, 0.0]);
+        assert_eq!(right, [2.0, 3.0, 0.0, 0.0]);
+    }
 
     #[test]
     fn derive_paths_for_video_and_audio_only() {

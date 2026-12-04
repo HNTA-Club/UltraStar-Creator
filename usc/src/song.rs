@@ -139,26 +139,38 @@ fn render_track(
     }
 
     track.sort_by_key(|rn| rn.syllable_idx);
-    let break_between = |a: usize, b: usize| (a..b).any(|idx| syllables[idx].line_end);
+    let break_between = |a: usize, b: usize| {
+        syllables
+            .iter()
+            .take(b)
+            .skip(a)
+            .any(|syllable| syllable.line_end)
+    };
 
-    for i in 1..track.len() {
-        let need_break = break_between(track[i - 1].syllable_idx, track[i].syllable_idx);
-        let min_start = track[i - 1].start + if need_break { 2 } else { 1 };
-        if track[i].start < min_start {
-            track[i].start = min_start;
-        }
-        let max_prev_end = track[i].start - if need_break { 1 } else { 0 };
-        if track[i - 1].start + track[i - 1].len > max_prev_end {
-            track[i - 1].len = (max_prev_end - track[i - 1].start).max(1);
+    let mut notes = track.iter_mut();
+    if let Some(mut prev) = notes.next() {
+        for current in notes {
+            let need_break = break_between(prev.syllable_idx, current.syllable_idx);
+            let min_start = prev.start + if need_break { 2 } else { 1 };
+            if current.start < min_start {
+                current.start = min_start;
+            }
+            let max_prev_end = current.start - if need_break { 1 } else { 0 };
+            if prev.start + prev.len > max_prev_end {
+                prev.len = (max_prev_end - prev.start).max(1);
+            }
+            prev = current;
         }
     }
 
-    for i in 0..track.len() {
-        let rn = &track[i];
+    let mut notes = track.iter().peekable();
+    while let Some(rn) = notes.next() {
         lines.push(format!(": {} {} 0 {}", rn.start, rn.len, rn.text));
-        if i + 1 < track.len() && break_between(rn.syllable_idx, track[i + 1].syllable_idx) {
+        if let Some(next) = notes.peek()
+            && break_between(rn.syllable_idx, next.syllable_idx)
+        {
             let prev_end = rn.start + rn.len;
-            let next_start = track[i + 1].start;
+            let next_start = next.start;
             let mid = prev_end + (next_start - prev_end) / 2;
             let break_beat = mid.clamp(prev_end, next_start);
             lines.push(format!("- {break_beat}"));
@@ -242,6 +254,19 @@ mod tests {
         let syl = [s("a", Solo, false), s("b", Solo, false)];
         let out = render(&h(), &syl, &[n(1, 1000.0, 100.0), n(0, 2000.0, 100.0)]);
         assert!(out.ends_with("#GAP:1000\n: 20 1 0 a\n: 21 2 0 b\nE\n"));
+    }
+
+    #[test]
+    fn duplicate_and_invalid_syllable_indices() {
+        let syl = [s("a", Solo, true), s("b", Solo, false)];
+        let notes = [
+            n(0, 1000.0, 100.0),
+            n(0, 1000.0, 100.0),
+            n(2, 1000.0, 100.0),
+            n(1, 1000.0, 100.0),
+        ];
+        let out = render(&h(), &syl, &notes);
+        assert!(out.ends_with(": 0 1 0 a\n: 1 1 0 a\n- 2\n: 3 2 0 b\nE\n"));
     }
 
     #[test]

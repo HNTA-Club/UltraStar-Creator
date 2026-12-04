@@ -182,7 +182,7 @@ pub fn show(
 
     // Tap button
     let dark = ui.visuals().dark_mode;
-    let current_syl = session.and_then(|s| s.current().map(|idx| &s.syllables()[idx]));
+    let current_syl = session.and_then(|s| s.current().and_then(|idx| s.syllables().get(idx)));
 
     let tap_enabled = state == PlaybackState::Playing && current_syl.is_some();
     let tap_text = current_syl
