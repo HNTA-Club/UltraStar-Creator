@@ -193,22 +193,23 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
     let mut saw_duet_tracks = false;
     let mut beat_offset: i64 = 0;
 
-    let flush_line = |cur_notes: &mut Vec<RawNote>, track: RawTrack, raw_lines: &mut Vec<RawLine>| {
-        if cur_notes.is_empty() {
-            return;
-        }
-        let notes = std::mem::take(cur_notes);
-        let joined = join_line_notes(&notes, split_char);
-        if !joined.is_empty() {
-            let first_start_beat = notes[0].start_beat;
-            raw_lines.push(RawLine {
-                track,
-                first_start_beat,
-                notes,
-                text: joined,
-            });
-        }
-    };
+    let flush_line =
+        |cur_notes: &mut Vec<RawNote>, track: RawTrack, raw_lines: &mut Vec<RawLine>| {
+            if cur_notes.is_empty() {
+                return;
+            }
+            let notes = std::mem::take(cur_notes);
+            let joined = join_line_notes(&notes, split_char);
+            if !joined.is_empty() {
+                let first_start_beat = notes[0].start_beat;
+                raw_lines.push(RawLine {
+                    track,
+                    first_start_beat,
+                    notes,
+                    text: joined,
+                });
+            }
+        };
 
     for line in text.lines() {
         let trimmed = line.trim();
@@ -409,7 +410,8 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
             line.text
         };
         let line_syl_start = syl_idx;
-        let line_syl_count = crate::lyrics::syllables(&crate::lyrics::clean(&line_text), is_duet).len();
+        let line_syl_count =
+            crate::lyrics::syllables(&crate::lyrics::clean(&line_text), is_duet).len();
         let line_syl_end = line_syl_start + line_syl_count;
         let line_notes_start = notes.len();
         lyrics_lines.push(line_text);
@@ -510,24 +512,14 @@ pub fn render(header: &Header, syllables: &[Syllable], notes: &[Note]) -> String
         lines.push(format!("#P2:{s2}"));
 
         lines.push("P 1".into());
-        render_track(
-            &mut lines,
-            syllables,
-            notes,
-            gap_ms,
-            eff_bpm,
-            |role| matches!(role, Role::P1 | Role::Both | Role::Solo),
-        );
+        render_track(&mut lines, syllables, notes, gap_ms, eff_bpm, |role| {
+            matches!(role, Role::P1 | Role::Both | Role::Solo)
+        });
 
         lines.push("P 2".into());
-        render_track(
-            &mut lines,
-            syllables,
-            notes,
-            gap_ms,
-            eff_bpm,
-            |role| matches!(role, Role::P2 | Role::Both),
-        );
+        render_track(&mut lines, syllables, notes, gap_ms, eff_bpm, |role| {
+            matches!(role, Role::P2 | Role::Both)
+        });
     } else {
         render_track(&mut lines, syllables, notes, gap_ms, eff_bpm, |_| true);
     }
@@ -667,8 +659,16 @@ mod tests {
 
     #[test]
     fn solo_basic() {
-        let syl = [s("Hel", Solo, false), s("lo ", Solo, false), s("world", Solo, true)];
-        let notes = [n(0, 1000.0, 200.0), n(1, 1250.0, 150.0), n(2, 1500.0, 400.0)];
+        let syl = [
+            s("Hel", Solo, false),
+            s("lo ", Solo, false),
+            s("world", Solo, true),
+        ];
+        let notes = [
+            n(0, 1000.0, 200.0),
+            n(1, 1250.0, 150.0),
+            n(2, 1500.0, 400.0),
+        ];
         assert_eq!(
             render(&h(), &syl, &notes),
             "#TITLE:T\n#ARTIST:A\n#MP3:a.mp3\n#BPM:300\n#GAP:1000\n: 0 4 0 Hel\n: 5 3 0 lo \n: 10 8 0 world\nE\n"
@@ -700,7 +700,11 @@ mod tests {
     fn bpm_1500_zero_length_taps() {
         let mut hd = h();
         hd.bpm = 1500.0;
-        let syl = [s("a", Solo, false), s("b", Solo, false), s("c", Solo, false)];
+        let syl = [
+            s("a", Solo, false),
+            s("b", Solo, false),
+            s("c", Solo, false),
+        ];
         let out = render(&hd, &syl, &[n(0, 0.0, 0.0), n(1, 0.0, 0.0), n(2, 1.0, 0.0)]);
         assert!(out.ends_with("#BPM:1500\n#GAP:0\n: 0 1 0 a\n: 1 1 0 b\n: 2 1 0 c\nE\n"));
     }
@@ -731,7 +735,11 @@ mod tests {
         let mut hd = h();
         hd.duet = Some(("Ann".into(), "Bob".into()));
         let syl = [s("x", P1, true), s("y", P2, true), s("z", Both, true)];
-        let notes = [n(0, 1000.0, 100.0), n(1, 2000.0, 100.0), n(2, 3000.0, 100.0)];
+        let notes = [
+            n(0, 1000.0, 100.0),
+            n(1, 2000.0, 100.0),
+            n(2, 3000.0, 100.0),
+        ];
         assert_eq!(
             render(&hd, &syl, &notes),
             "#TITLE:T\n#ARTIST:A\n#MP3:a.mp3\n#BPM:300\n#GAP:1000\n\
@@ -755,9 +763,16 @@ mod tests {
         let mut hd = h();
         hd.duet = Some(("Ann".into(), "Bob".into()));
         let syl = [s("Foo ", P1, false), s("Bar", P2, true), s("Baz", P1, true)];
-        let notes = [n(0, 1000.0, 100.0), n(1, 1200.0, 100.0), n(2, 2000.0, 100.0)];
+        let notes = [
+            n(0, 1000.0, 100.0),
+            n(1, 1200.0, 100.0),
+            n(2, 2000.0, 100.0),
+        ];
         let out = render(&hd, &syl, &notes);
-        assert!(out.contains("P 1\n: 0 2 0 Foo \n- 11\n: 20 2 0 Baz\n"), "got:\n{out}");
+        assert!(
+            out.contains("P 1\n: 0 2 0 Foo \n- 11\n: 20 2 0 Baz\n"),
+            "got:\n{out}"
+        );
     }
 
     #[test]
@@ -938,8 +953,16 @@ E\n\
         assert!(out.contains("\nE\n"));
 
         let bad_notes = vec![
-            Note { syllable: 0, start_ms: f64::MAX / 2.0, dur_ms: 1e20 },
-            Note { syllable: 1, start_ms: f64::MAX / 2.0, dur_ms: 10.0 },
+            Note {
+                syllable: 0,
+                start_ms: f64::MAX / 2.0,
+                dur_ms: 1e20,
+            },
+            Note {
+                syllable: 1,
+                start_ms: f64::MAX / 2.0,
+                dur_ms: 10.0,
+            },
         ];
         let out2 = render(&h(), &[s("a", Solo, true), s("b", Solo, true)], &bad_notes);
         assert!(out2.contains("\nE\n"));
@@ -961,8 +984,16 @@ E\n\
         };
         let syls = vec![s("Hi", Solo, true)];
         let notes = vec![
-            Note { syllable: 0, start_ms: -200.0, dur_ms: 100.0 },
-            Note { syllable: 99, start_ms: -9999.0, dur_ms: 50.0 },
+            Note {
+                syllable: 0,
+                start_ms: -200.0,
+                dur_ms: 100.0,
+            },
+            Note {
+                syllable: 99,
+                start_ms: -9999.0,
+                dur_ms: 50.0,
+            },
         ];
         let out = render(&header, &syls, &notes);
         assert!(out.contains("#TITLE:Line 1  Line 2\n"));

@@ -402,10 +402,7 @@ impl UscApp {
                         if find_ultrastar_txt_in_dir(dir, Some(m)).is_some() {
                             found.push("UltraStar .txt");
                         }
-                        let master_name = m
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("audio");
+                        let master_name = m.file_name().and_then(|n| n.to_str()).unwrap_or("audio");
                         if found.is_empty() {
                             format!("Found: {master_name}")
                         } else {

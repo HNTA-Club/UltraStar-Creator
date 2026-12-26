@@ -19,8 +19,7 @@ type BassInitFn = unsafe extern "system" fn(i32, u32, u32, *mut c_void, *const c
 type BassFreeFn = unsafe extern "system" fn() -> i32;
 type BassGetVersionFn = unsafe extern "system" fn() -> u32;
 type BassErrorGetCodeFn = unsafe extern "system" fn() -> i32;
-type BassStreamCreateFileFn =
-    unsafe extern "system" fn(u32, *const c_void, u64, u64, u32) -> u32;
+type BassStreamCreateFileFn = unsafe extern "system" fn(u32, *const c_void, u64, u64, u32) -> u32;
 type BassStreamFreeFn = unsafe extern "system" fn(u32) -> i32;
 type BassChannelPlayFn = unsafe extern "system" fn(u32, i32) -> i32;
 type BassChannelPauseFn = unsafe extern "system" fn(u32) -> i32;
@@ -430,7 +429,9 @@ impl AudioEngine {
         if ok == 0 {
             // SAFETY: Queries the calling thread's last BASS error code.
             let code = unsafe { (self.libs.bass_error_get_code)() };
-            return Err(format!("BASS_ChannelSetAttribute(TEMPO) failed (error {code})"));
+            return Err(format!(
+                "BASS_ChannelSetAttribute(TEMPO) failed (error {code})"
+            ));
         }
         Ok(())
     }
@@ -585,7 +586,10 @@ fn encode_windows_bass_path(path: &Path) -> Result<Vec<u16>, String> {
         .encode_wide()
         .collect();
     if wide.contains(&0) {
-        return Err(format!("audio path contains interior NUL: {}", path.display()));
+        return Err(format!(
+            "audio path contains interior NUL: {}",
+            path.display()
+        ));
     }
     wide.push(0);
     Ok(wide)

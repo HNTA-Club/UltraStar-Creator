@@ -133,8 +133,13 @@ fn show_bass_about(ui: &mut egui::Ui, bass_versions: Option<(u32, u32)>) {
         }
     }
     ui.add_space(6.0);
-    ui.label("License: Proprietary — free for non-commercial use only (Un4seen Developments Ltd.).");
-    ui.hyperlink_to("Un4seen Developments — BASS", "https://www.un4seen.com/bass.html");
+    ui.label(
+        "License: Proprietary — free for non-commercial use only (Un4seen Developments Ltd.).",
+    );
+    ui.hyperlink_to(
+        "Un4seen Developments — BASS",
+        "https://www.un4seen.com/bass.html",
+    );
 }
 
 fn show_htdemucs_about(ui: &mut egui::Ui) {
@@ -147,7 +152,10 @@ fn show_htdemucs_about(ui: &mut egui::Ui) {
     ui.label("Model weights are fetched on first separation run and cached locally.");
     ui.label("License: MIT (Demucs) / MIT or Apache-2.0 (stem-splitter-core)");
     ui.horizontal_wrapped(|ui| {
-        ui.hyperlink_to("Demucs (Meta Research)", "https://github.com/facebookresearch/demucs");
+        ui.hyperlink_to(
+            "Demucs (Meta Research)",
+            "https://github.com/facebookresearch/demucs",
+        );
         ui.label("•");
         ui.hyperlink_to(
             "stem-splitter-core",

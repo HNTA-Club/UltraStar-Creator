@@ -83,7 +83,10 @@ pub(super) fn show(
             actions.stop = true;
         }
         if ui
-            .add_enabled(can_reset, egui::Button::new(format!("Reset ({MOD_LABEL}+R)")))
+            .add_enabled(
+                can_reset,
+                egui::Button::new(format!("Reset ({MOD_LABEL}+R)")),
+            )
             .clicked()
         {
             actions.reset = true;
@@ -169,7 +172,10 @@ pub(super) fn show(
                             Filter::P2Only,
                             Filter::BothOnly,
                         ] {
-                            if ui.selectable_value(&mut selected, f, filter_label(f)).changed() {
+                            if ui
+                                .selectable_value(&mut selected, f, filter_label(f))
+                                .changed()
+                            {
                                 actions.filter_changed = Some(selected);
                             }
                         }

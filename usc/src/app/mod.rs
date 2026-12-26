@@ -17,10 +17,6 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::app::about::AboutTopic;
-#[cfg(test)]
-use artwork::format_artwork_label;
-pub(crate) use artwork::{artwork_slot_widget, ctx_has_hovered_files, help_icon};
-use artwork::PendingDroppedImage;
 use crate::audio::AudioEngine;
 use crate::lyrics::{Role, clean, syllabify, syllabify_with_sep, syllables};
 use crate::media::{
@@ -35,6 +31,10 @@ use crate::song::{
 };
 use crate::stems::default_songs_dir;
 use crate::tapping::{Filter, Note, Session};
+use artwork::PendingDroppedImage;
+#[cfg(test)]
+use artwork::format_artwork_label;
+pub(crate) use artwork::{artwork_slot_widget, ctx_has_hovered_files, help_icon};
 use modals::{FinishModal, FirstRunModal};
 use prepare_media::StemsModalState;
 
@@ -444,8 +444,7 @@ impl UscApp {
         }
 
         let apply_media = |new_val: String, cur: &mut String| {
-            if !new_val.trim().is_empty()
-                && song_dir.is_none_or(|dir| dir.join(&new_val).is_file())
+            if !new_val.trim().is_empty() && song_dir.is_none_or(|dir| dir.join(&new_val).is_file())
             {
                 *cur = new_val;
             }
@@ -642,8 +641,7 @@ impl UscApp {
             }
         };
         self.header.cover = keep_or(&self.header.cover, &media.images, &media.cover);
-        self.header.background =
-            keep_or(&self.header.background, &media.images, &media.background);
+        self.header.background = keep_or(&self.header.background, &media.images, &media.background);
         self.header.video = keep_or(&self.header.video, &media.videos, &media.video);
         self.header.instrumental = keep_or(
             &self.header.instrumental,
@@ -1037,8 +1035,7 @@ impl UscApp {
     }
 
     fn open_audio_dialog(&mut self) {
-        let mut dlg = rfd::FileDialog::new()
-            .add_filter("Audio files", &["mp3", "ogg", "m4a"]);
+        let mut dlg = rfd::FileDialog::new().add_filter("Audio files", &["mp3", "ogg", "m4a"]);
         if let Some(dir) = &self.default_dir {
             dlg = dlg.set_directory(dir);
         }
@@ -1128,7 +1125,8 @@ impl UscApp {
         if !self.is_duet || matches!(self.state, PlaybackState::Playing | PlaybackState::Paused) {
             return;
         }
-        let (updated, sel) = lyrics::toggle_role_on_lines(&self.lyrics_text, self.lyrics_cursor, role);
+        let (updated, sel) =
+            lyrics::toggle_role_on_lines(&self.lyrics_text, self.lyrics_cursor, role);
         self.lyrics_text = updated;
         self.lyrics_cursor = sel;
         self.pending_cursor = Some(sel);
@@ -1184,7 +1182,11 @@ impl UscApp {
                     self.reset_tapping();
                     continue;
                 }
-                if modifiers.alt && !modifiers.command && !modifiers.shift && self.is_duet && !locked
+                if modifiers.alt
+                    && !modifiers.command
+                    && !modifiers.shift
+                    && self.is_duet
+                    && !locked
                 {
                     match key {
                         egui::Key::Num1 => self.apply_role_assignment(Role::P1),
@@ -1411,7 +1413,8 @@ impl eframe::App for UscApp {
                     }
                     let syls = syllables(&clean(&self.lyrics_text), self.is_duet);
                     if !syls.is_empty() {
-                        self.session = Some(Session::new(syls, new_filter, self.kept_notes.clone()));
+                        self.session =
+                            Some(Session::new(syls, new_filter, self.kept_notes.clone()));
                     }
                     self.refresh_output();
                 }
@@ -1532,9 +1535,10 @@ fn configure_cjk_fallback_font(ctx: &egui::Context) {
     for path in candidates {
         if let Ok(bytes) = std::fs::read(&path) {
             let mut fonts = egui::FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("cjk_fallback".into(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                "cjk_fallback".into(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts
                     .families
@@ -1772,7 +1776,10 @@ mod tests {
         assert_ne!(standalone_n, base, "hatsuon Standalone must change preview");
         assert_ne!(no_merge, base, "merge_diphthongs must change preview");
         assert_ne!(strict, base, "strict_mora must change preview");
-        assert!(base.to_lowercase().contains("kai"), "expected takai in {base}");
+        assert!(
+            base.to_lowercase().contains("kai"),
+            "expected takai in {base}"
+        );
     }
 
     #[test]
@@ -1808,10 +1815,7 @@ mod tests {
     fn settings_ini_roundtrips_paths_unicode_and_empty_values() {
         let mut map = BTreeMap::new();
         map.insert("creator", "takai".to_owned());
-        map.insert(
-            "songs_dir",
-            r"D:\Karaoke Songs\HNTA Club".to_owned(),
-        );
+        map.insert("songs_dir", r"D:\Karaoke Songs\HNTA Club".to_owned());
         map.insert("romaji_split_char", "•".to_owned());
         map.insert("empty_key", String::new());
         map.insert("stripped", "a\r\nb".to_owned());
@@ -1824,7 +1828,10 @@ mod tests {
             parsed.get("songs_dir").map(String::as_str),
             Some(r"D:\Karaoke Songs\HNTA Club")
         );
-        assert_eq!(parsed.get("romaji_split_char").map(String::as_str), Some("•"));
+        assert_eq!(
+            parsed.get("romaji_split_char").map(String::as_str),
+            Some("•")
+        );
         assert_eq!(parsed.get("empty_key").map(String::as_str), Some(""));
         assert_eq!(parsed.get("stripped").map(String::as_str), Some("ab"));
     }

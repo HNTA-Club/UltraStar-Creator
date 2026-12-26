@@ -215,8 +215,11 @@ pub fn find_ultrastar_txt_in_dir(dir: &Path, master_audio: Option<&Path>) -> Opt
         };
         const MAX_PREFIX: usize = 16 * 1024;
         let mut bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_PREFIX as u64), &mut bytes)
-            .is_err()
+        if std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, MAX_PREFIX as u64),
+            &mut bytes,
+        )
+        .is_err()
         {
             continue;
         }
@@ -325,8 +328,8 @@ pub fn scan_folder(audio_path: &Path) -> FolderMedia {
 
     media.cover = pick_cover(&media.images);
     media.background = pick_background(&media.images);
-    media.video = find_ci(&media.videos, &["_muted", "[vid]"])
-        .or_else(|| media.videos.first().cloned());
+    media.video =
+        find_ci(&media.videos, &["_muted", "[vid]"]).or_else(|| media.videos.first().cloned());
 
     let main_name = audio_path
         .file_name()
@@ -335,7 +338,14 @@ pub fn scan_folder(audio_path: &Path) -> FolderMedia {
     media.instrumental = pick_audio_match(
         &media.audios,
         main_name,
-        &["instrumental", "karaoke", "[inst]", "inst.", "_inst", "-inst"],
+        &[
+            "instrumental",
+            "karaoke",
+            "[inst]",
+            "inst.",
+            "_inst",
+            "-inst",
+        ],
     );
     media.vocals = pick_audio_match(
         &media.audios,
@@ -429,9 +439,11 @@ fn has_txt_dictionary(dir: &Path) -> bool {
     entries.flatten().any(|e| {
         let p = e.path();
         p.is_file()
-            && p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| KNOWN_DICTIONARIES.iter().any(|d| d.eq_ignore_ascii_case(name)))
+            && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                KNOWN_DICTIONARIES
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(name))
+            })
     })
 }
 
@@ -702,8 +714,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let img = image::RgbImage::from_pixel(4, 4, image::Rgb([120, 40, 200]));
         let mut png_bytes = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-            .unwrap();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
 
         let (name, w, h) =
             save_image_as_slot(&png_bytes, dir.path(), "YOASOBI - Idol", ImageSlot::Cover).unwrap();
@@ -748,7 +763,10 @@ mod tests {
         fs::write(other.join("song [Vocals].mp3"), b"").unwrap();
         fs::write(other.join("track.m4a"), b"").unwrap();
         fs::write(other.join("mix.mp3"), b"").unwrap();
-        assert_eq!(find_master_audio_in_dir(&other), Some(other.join("mix.mp3")));
+        assert_eq!(
+            find_master_audio_in_dir(&other),
+            Some(other.join("mix.mp3"))
+        );
     }
 
     #[test]
@@ -757,7 +775,11 @@ mod tests {
         let song_dir = tmp.path().join("Artist - Song");
         fs::create_dir_all(&song_dir).unwrap();
 
-        fs::write(song_dir.join("notes.txt"), "just plain notes\nnot ultrastar\n").unwrap();
+        fs::write(
+            song_dir.join("notes.txt"),
+            "just plain notes\nnot ultrastar\n",
+        )
+        .unwrap();
         assert_eq!(find_ultrastar_txt_in_dir(&song_dir, None), None);
 
         let us_body = "#TITLE:Song\n#ARTIST:Artist\n#BPM:300\n#GAP:0\n: 0 2 0 Hi\nE\n";

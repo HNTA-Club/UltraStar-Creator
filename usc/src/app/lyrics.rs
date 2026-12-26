@@ -63,7 +63,10 @@ pub fn toggle_role_on_lines(
     char_range: (usize, usize),
     role: Role,
 ) -> (String, (usize, usize)) {
-    let (sel_start, sel_end) = (char_range.0.min(char_range.1), char_range.0.max(char_range.1));
+    let (sel_start, sel_end) = (
+        char_range.0.min(char_range.1),
+        char_range.0.max(char_range.1),
+    );
     let lines: Vec<&str> = text.split('\n').collect();
 
     let mut line_bounds = Vec::with_capacity(lines.len());
@@ -330,12 +333,7 @@ fn role_button(ui: &mut egui::Ui, label: &str, role: Role) -> egui::Response {
     ui.add(egui::Button::new(egui::RichText::new(label).color(accent)))
 }
 
-fn show_teleprompter(
-    ui: &mut egui::Ui,
-    session: &Session,
-    is_duet: bool,
-    font_size: &mut f32,
-) {
+fn show_teleprompter(ui: &mut egui::Ui, session: &Session, is_duet: bool, font_size: &mut f32) {
     ui.horizontal(|ui| {
         ui.heading("Tapping Teleprompter");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -533,7 +531,11 @@ fn build_teleprompter_row_job(
                 byte_range: start..job.text.len(),
                 format: TextFormat {
                     font_id: font_id.clone(),
-                    color: if is_current_row { active_row_fg } else { muted_fg },
+                    color: if is_current_row {
+                        active_row_fg
+                    } else {
+                        muted_fg
+                    },
                     background: egui::Color32::TRANSPARENT,
                     ..Default::default()
                 },
@@ -610,10 +612,7 @@ fn build_lyrics_layout(
         } else {
             let bg = role_tint(role, dark);
             let accent = role_accent(role);
-            let tag_end_in_line = line
-                .find(']')
-                .map_or(0, |i| i + 1)
-                .min(line.len());
+            let tag_end_in_line = line.find(']').map_or(0, |i| i + 1).min(line.len());
 
             if tag_end_in_line > 0 {
                 job.sections.push(LayoutSection {
@@ -686,7 +685,13 @@ mod tests {
         );
         assert_eq!(job.text, "The ma•gi•cal po•tion");
         // Section 0 is "The" (highlighted), Section 1 is " " (transparent background)
-        assert_ne!(job.sections[0].format.background, egui::Color32::TRANSPARENT);
-        assert_eq!(job.sections[1].format.background, egui::Color32::TRANSPARENT);
+        assert_ne!(
+            job.sections[0].format.background,
+            egui::Color32::TRANSPARENT
+        );
+        assert_eq!(
+            job.sections[1].format.background,
+            egui::Color32::TRANSPARENT
+        );
     }
 }

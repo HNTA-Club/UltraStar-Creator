@@ -94,8 +94,7 @@ P 1\n: 0 2 0 x\n- 21\n: 40 2 0 z\nP 2\n: 20 2 0 y\n- 31\n: 40 2 0 z\nE\n"
 #[test]
 fn collision_after_line_end() {
     assert!(
-        run("a\nb", false, "1000 1480\n1490 1590")
-            .ends_with(": 0 9 0 a\n- 9\n: 10 2 0 b\nE\n")
+        run("a\nb", false, "1000 1480\n1490 1590").ends_with(": 0 9 0 a\n- 9\n: 10 2 0 b\nE\n")
     );
 }
 
@@ -166,12 +165,17 @@ fn random_sessions_always_valid() {
                 continue;
             }
             if line == "P 1" || line == "P 2" {
-                assert!(pending_break.is_none(), "seed {seed}: trailing break before {line}");
+                assert!(
+                    pending_break.is_none(),
+                    "seed {seed}: trailing break before {line}"
+                );
                 prev_note = None;
                 continue;
             }
             if let Some(rest) = line.strip_prefix("- ") {
-                let b: i64 = rest.parse().unwrap_or_else(|_| panic!("seed {seed}: bad break {line}"));
+                let b: i64 = rest
+                    .parse()
+                    .unwrap_or_else(|_| panic!("seed {seed}: bad break {line}"));
                 assert!(pending_break.is_none(), "seed {seed}: consecutive breaks");
                 let (ps, pl) = prev_note.unwrap_or_else(|| panic!("seed {seed}: leading break"));
                 assert!(b >= ps + pl, "seed {seed}: break {b} < prevEnd {}", ps + pl);
@@ -185,8 +189,15 @@ fn random_sessions_always_valid() {
                 assert!(start >= 0, "seed {seed}: negative start {start}");
                 assert!(len >= 1, "seed {seed}: len < 1 ({len})");
                 if let Some((ps, pl)) = prev_note {
-                    assert!(start > ps, "seed {seed}: non-increasing starts {ps} -> {start}");
-                    assert!(ps + pl <= start, "seed {seed}: overlap {} > {start}", ps + pl);
+                    assert!(
+                        start > ps,
+                        "seed {seed}: non-increasing starts {ps} -> {start}"
+                    );
+                    assert!(
+                        ps + pl <= start,
+                        "seed {seed}: overlap {} > {start}",
+                        ps + pl
+                    );
                 }
                 if let Some(b) = pending_break.take() {
                     assert!(b < start, "seed {seed}: break {b} >= nextStart {start}");
@@ -194,6 +205,9 @@ fn random_sessions_always_valid() {
                 prev_note = Some((start, len));
             }
         }
-        assert!(pending_break.is_none(), "seed {seed}: trailing break before E");
+        assert!(
+            pending_break.is_none(),
+            "seed {seed}: trailing break before E"
+        );
     }
 }

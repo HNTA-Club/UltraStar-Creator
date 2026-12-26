@@ -2,6 +2,7 @@
 name = "usc"
 version = "2.0.0-takai.1"
 edition = "2024"
+rust-version = "1.88"
 
 [dependencies]
 arboard = "3"
@@ -22,3 +23,15 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "t
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }

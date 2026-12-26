@@ -79,7 +79,10 @@ pub(crate) fn artwork_slot_widget(
     let stroke = if drag_over {
         ui.visuals().selection.stroke
     } else if files_being_dragged {
-        egui::Stroke::new(1.5_f32, ui.visuals().selection.stroke.color.gamma_multiply(0.7))
+        egui::Stroke::new(
+            1.5_f32,
+            ui.visuals().selection.stroke.color.gamma_multiply(0.7),
+        )
     } else if has_value {
         egui::Stroke::new(1.0_f32, ok_color.gamma_multiply(0.8))
     } else {

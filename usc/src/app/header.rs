@@ -390,12 +390,7 @@ fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
     changed
 }
 
-fn combo_preset_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut String,
-    presets: &[&str],
-) -> bool {
+fn combo_preset_row(ui: &mut egui::Ui, label: &str, value: &mut String, presets: &[&str]) -> bool {
     ui.label(label);
     let mut changed = false;
     let display = if value.is_empty() {
@@ -423,12 +418,7 @@ fn combo_preset_row(
     changed
 }
 
-fn media_combo_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut String,
-    items: &[String],
-) -> bool {
+fn media_combo_row(ui: &mut egui::Ui, label: &str, value: &mut String, items: &[String]) -> bool {
     ui.label(label);
     let mut changed = false;
     let display = if value.is_empty() {
@@ -441,7 +431,10 @@ fn media_combo_row(
         .width(160.0)
         .truncate()
         .show_ui(ui, |ui| {
-            if ui.selectable_value(value, String::new(), "(none)").changed() {
+            if ui
+                .selectable_value(value, String::new(), "(none)")
+                .changed()
+            {
                 changed = true;
             }
             for item in items {

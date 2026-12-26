@@ -37,9 +37,9 @@ jobs:
             rm -rf target/*/build/lindera-ipadic* target/*/build/ort-sys* target/*/.fingerprint/lindera-ipadic* target/*/.fingerprint/ort-sys*
           fi
           mkdir -p target/release/examples target/release/deps target/release/build/examples target/release/build/deps
-      - run: cargo test --release
+      - run: cargo test --locked --release
         working-directory: usc
-      - run: cargo build --release
+      - run: cargo build --locked --release
         working-directory: usc
 
       - name: Stage and verify Windows package
@@ -52,8 +52,12 @@ jobs:
           Expand-Archive -Path bass.zip -DestinationPath bass-tmp -Force
           Expand-Archive -Path bass_fx.zip -DestinationPath fx-tmp -Force
           Copy-Item usc/target/release/usc.exe dist/
-          $dml = Get-ChildItem -Recurse usc/target -Filter DirectML.dll | Select-Object -First 1
-          if ($dml) { Copy-Item $dml.FullName dist/ }
+          $dml = Get-ChildItem -Recurse usc/target/release -Filter DirectML.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $dml -and $env:ORT_CACHE_DIR -and (Test-Path $env:ORT_CACHE_DIR)) {
+            $dml = Get-ChildItem -Recurse $env:ORT_CACHE_DIR -Filter DirectML.dll -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $dml) { throw "DirectML.dll not found in usc/target/release or ORT_CACHE_DIR" }
+          Copy-Item $dml.FullName dist/
           Copy-Item bass-tmp/x64/bass.dll dist/
           Copy-Item fx-tmp/x64/bass_fx.dll dist/
           Copy-Item syllabification/*.txt dist/
@@ -93,6 +97,7 @@ jobs:
           cp fx-tmp/libbass_fx.dylib "$APP/Contents/MacOS/"
           cp syllabification/*.txt "$APP/Contents/Resources/"
           cp setup/macos/UltraStar-Creator.icns "$APP/Contents/Resources/"
+          VERSION=$(awk -F'"' '/^version =/{print $2; exit}' usc/Cargo.toml)
           printf '%s\n' \
             '<?xml version="1.0" encoding="UTF-8"?>' \
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -102,6 +107,9 @@ jobs:
             '  <key>CFBundleName</key><string>UltraStar-Creator</string>' \
             '  <key>CFBundleIconFile</key><string>UltraStar-Creator.icns</string>' \
             '  <key>CFBundlePackageType</key><string>APPL</string>' \
+            "  <key>CFBundleShortVersionString</key><string>${VERSION}</string>" \
+            "  <key>CFBundleVersion</key><string>${VERSION}</string>" \
+            '  <key>NSHighResolutionCapable</key><true/>' \
             '</dict></plist>' > "$APP/Contents/Info.plist"
           codesign --force --deep --sign - "$APP"
           "./$APP/Contents/MacOS/usc" --check-bass

@@ -107,8 +107,7 @@ impl Session {
         }
         let mut start = self.pos - 1;
         while start > 0
-            && !(self.queue[start - 1]..self.queue[start])
-                .any(|idx| self.syllables[idx].line_end)
+            && !(self.queue[start - 1]..self.queue[start]).any(|idx| self.syllables[idx].line_end)
         {
             start -= 1;
         }
@@ -210,8 +209,16 @@ mod tests {
         assert_eq!(
             s.notes(),
             vec![
-                Note { syllable: 0, start_ms: 1000.0, dur_ms: 200.0 },
-                Note { syllable: 1, start_ms: 1300.0, dur_ms: 100.0 },
+                Note {
+                    syllable: 0,
+                    start_ms: 1000.0,
+                    dur_ms: 200.0
+                },
+                Note {
+                    syllable: 1,
+                    start_ms: 1300.0,
+                    dur_ms: 100.0
+                },
             ]
         );
         assert_eq!(s.current(), Some(2));
@@ -273,7 +280,11 @@ mod tests {
         assert!(!s.release(1400.0));
         assert_eq!(
             s.notes(),
-            vec![Note { syllable: 0, start_ms: 1000.0, dur_ms: 200.0 }]
+            vec![Note {
+                syllable: 0,
+                start_ms: 1000.0,
+                dur_ms: 200.0
+            }]
         );
         let mut empty = Session::new(vec![], Filter::All, vec![]);
         empty.press(0.0);
@@ -284,9 +295,21 @@ mod tests {
     #[test]
     fn filter_and_two_passes() {
         let syl = vec![
-            Syllable { text: "x".into(), role: Role::P1, line_end: true },
-            Syllable { text: "y".into(), role: Role::P2, line_end: true },
-            Syllable { text: "z".into(), role: Role::Both, line_end: true },
+            Syllable {
+                text: "x".into(),
+                role: Role::P1,
+                line_end: true,
+            },
+            Syllable {
+                text: "y".into(),
+                role: Role::P2,
+                line_end: true,
+            },
+            Syllable {
+                text: "z".into(),
+                role: Role::Both,
+                line_end: true,
+            },
         ];
         let mut p1 = Session::new(syl.clone(), Filter::P1Only, vec![]);
         p1.press(1000.0);
@@ -306,9 +329,21 @@ mod tests {
     #[test]
     fn undo_row_filtered_stops_at_line_boundary() {
         let syl = vec![
-            Syllable { text: "a".into(), role: Role::P1, line_end: false },
-            Syllable { text: "b".into(), role: Role::P2, line_end: true },
-            Syllable { text: "c".into(), role: Role::P1, line_end: true },
+            Syllable {
+                text: "a".into(),
+                role: Role::P1,
+                line_end: false,
+            },
+            Syllable {
+                text: "b".into(),
+                role: Role::P2,
+                line_end: true,
+            },
+            Syllable {
+                text: "c".into(),
+                role: Role::P1,
+                line_end: true,
+            },
         ];
         let mut s = Session::new(syl, Filter::P1Only, vec![]);
         s.press(1000.0);
@@ -343,11 +378,31 @@ mod tests {
     #[test]
     fn queued_lines_groups_by_line_boundaries_and_tracks_active_line() {
         let syl = vec![
-            Syllable { text: "Hel".into(), role: Role::P1, line_end: false },
-            Syllable { text: "lo".into(), role: Role::P1, line_end: false },
-            Syllable { text: "skip".into(), role: Role::P2, line_end: true },
-            Syllable { text: "world".into(), role: Role::P1, line_end: true },
-            Syllable { text: "bye".into(), role: Role::P1, line_end: true },
+            Syllable {
+                text: "Hel".into(),
+                role: Role::P1,
+                line_end: false,
+            },
+            Syllable {
+                text: "lo".into(),
+                role: Role::P1,
+                line_end: false,
+            },
+            Syllable {
+                text: "skip".into(),
+                role: Role::P2,
+                line_end: true,
+            },
+            Syllable {
+                text: "world".into(),
+                role: Role::P1,
+                line_end: true,
+            },
+            Syllable {
+                text: "bye".into(),
+                role: Role::P1,
+                line_end: true,
+            },
         ];
         let mut s = Session::new(syl, Filter::P1Only, vec![]);
         let (lines, active) = s.queued_lines();

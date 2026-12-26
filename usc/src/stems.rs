@@ -122,7 +122,6 @@ pub enum StemsEvent {
     Finished(Result<DerivedOutputs, String>),
 }
 
-
 #[allow(clippy::missing_const_for_fn, reason = "Not actually a const function")]
 pub fn configure_no_window(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
@@ -404,7 +403,9 @@ pub fn sanitize_filename_part(s: &str) -> String {
             _ => c,
         })
         .collect();
-    cleaned.trim_matches(|c: char| c == ' ' || c == '.').to_owned()
+    cleaned
+        .trim_matches(|c: char| c == ' ' || c == '.')
+        .to_owned()
 }
 
 pub fn resolve_base_name(artist: &str, title: &str, fallback_stem: &str) -> String {
@@ -415,7 +416,11 @@ pub fn resolve_base_name(artist: &str, title: &str, fallback_stem: &str) -> Stri
         (true, false) => t,
         (false, true) => {
             let fb = sanitize_filename_part(fallback_stem);
-            if fb.is_empty() { a } else { format!("{a} - {fb}") }
+            if fb.is_empty() {
+                a
+            } else {
+                format!("{a} - {fb}")
+            }
         }
         (true, true) => sanitize_filename_part(fallback_stem),
     };
@@ -456,11 +461,7 @@ pub fn derive_output_paths(
     }
 }
 
-pub fn build_ytdlp_args(
-    ffmpeg_bin: Option<&Path>,
-    url: &str,
-    output_dir: &Path,
-) -> Vec<String> {
+pub fn build_ytdlp_args(ffmpeg_bin: Option<&Path>, url: &str, output_dir: &Path) -> Vec<String> {
     let target_pattern = output_dir.join("%(title)s.%(ext)s");
     let mut args = vec![
         "--no-playlist".to_owned(),
@@ -494,8 +495,7 @@ pub fn download_url_media(
         "URL downloading requires yt-dlp, which was not found.\nClick 'Check / Download Tools' to install portable FFmpeg & yt-dlp automatically.".to_owned()
     })?;
 
-    fs::create_dir_all(output_dir)
-        .map_err(|e| format!("Failed to create download dir: {e}"))?;
+    fs::create_dir_all(output_dir).map_err(|e| format!("Failed to create download dir: {e}"))?;
 
     let before_files: HashSet<PathBuf> = fs::read_dir(output_dir)
         .ok()
@@ -762,7 +762,10 @@ fn format_worker_event(ev: &StemsEvent) -> Option<String> {
         }
         StemsEvent::Progress { fraction, status } => {
             let clean = status.replace(['\r', '\n'], " ");
-            Some(format!("PROGRESS {:.4} {clean}\n", fraction.clamp(0.0, 1.0)))
+            Some(format!(
+                "PROGRESS {:.4} {clean}\n",
+                fraction.clamp(0.0, 1.0)
+            ))
         }
         StemsEvent::SetupFinished(_) | StemsEvent::Finished(_) => None,
     }
@@ -1027,8 +1030,8 @@ fn download_to_file(
         return Err(format!("{label} download returned HTTP {}", resp.status()));
     }
 
-    let file = fs::File::create(dest)
-        .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
+    let file =
+        fs::File::create(dest).map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
     let mut writer = BufWriter::new(file);
     let mut buf = [0u8; 64 * 1024];
 
@@ -1085,7 +1088,10 @@ pub fn download_and_extract_ffmpeg(
         "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
     };
 
-    send_log(tx, format!("Downloading official FFmpeg static build from {url}…"));
+    send_log(
+        tx,
+        format!("Downloading official FFmpeg static build from {url}…"),
+    );
     send_progress(tx, 0.15, "Downloading FFmpeg archive…");
 
     let temp_extract = env::temp_dir().join(format!("usc_ffmpeg_setup_{}", std::process::id()));
@@ -1135,10 +1141,7 @@ pub fn download_and_extract_ffmpeg(
 
     send_log(
         tx,
-        format!(
-            "FFmpeg & FFprobe installed to {}",
-            target_bin_dir.display()
-        ),
+        format!("FFmpeg & FFprobe installed to {}", target_bin_dir.display()),
     );
     Ok(())
 }
@@ -1223,7 +1226,11 @@ pub fn run_tools_setup(
     let need_ytdlp = ytdlp_found.is_none() || force;
 
     if !need_ffmpeg && !need_ytdlp {
-        send_progress(&tx, 1.0, "All tools (FFmpeg, FFprobe, yt-dlp) are already installed!");
+        send_progress(
+            &tx,
+            1.0,
+            "All tools (FFmpeg, FFprobe, yt-dlp) are already installed!",
+        );
         send_log(&tx, "All tools are already present and ready.");
         return Ok(());
     }
@@ -1420,7 +1427,11 @@ pub fn process_media(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("input"),
-                if is_video { "video+audio" } else { "audio-only" }
+                if is_video {
+                    "video+audio"
+                } else {
+                    "audio-only"
+                }
             ),
         );
 
@@ -1595,8 +1606,12 @@ pub fn process_media(
         })?;
 
         check_cancelled(&cancel)?;
-        fs::create_dir_all(&song_dir)
-            .map_err(|e| format!("Failed to create song output folder {}: {e}", song_dir.display()))?;
+        fs::create_dir_all(&song_dir).map_err(|e| {
+            format!(
+                "Failed to create song output folder {}: {e}",
+                song_dir.display()
+            )
+        })?;
         move_or_copy(&staged.mp3, &final_derived.mp3)?;
         if let (Some(src_mp4), Some(dst_mp4)) = (&staged.muted_mp4, &final_derived.muted_mp4) {
             move_or_copy(src_mp4, dst_mp4)?;
@@ -1703,8 +1718,14 @@ mod tests {
         assert!(args.contains(&"--no-playlist".to_owned()));
         assert!(args.contains(&"bv*+ba/b".to_owned()));
         assert!(args.contains(&"mp4".to_owned()));
-        assert!(args.windows(2).any(|w| w == ["--ffmpeg-location", "/opt/usc/bin"]));
-        assert_eq!(args.last().map(String::as_str), Some("https://example.com/media/abc"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--ffmpeg-location", "/opt/usc/bin"])
+        );
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("https://example.com/media/abc")
+        );
     }
 
     #[test]
@@ -1718,7 +1739,10 @@ mod tests {
             "A_B - Song_ _Test__"
         );
         assert_eq!(resolve_base_name("", "Only Title", "raw"), "Only Title");
-        assert_eq!(resolve_base_name("", "", "yt [Official MV]"), "yt [Official MV]");
+        assert_eq!(
+            resolve_base_name("", "", "yt [Official MV]"),
+            "yt [Official MV]"
+        );
     }
 
     #[test]
@@ -1830,10 +1854,7 @@ mod tests {
     fn expected_stem_paths_builds_all_four_wavs() {
         let dir = Path::new("/tmp/stems");
         let res = expected_stem_paths(dir);
-        assert_eq!(
-            Path::new(&res.vocals_path),
-            dir.join("raw_stem_vocals.wav")
-        );
+        assert_eq!(Path::new(&res.vocals_path), dir.join("raw_stem_vocals.wav"));
         assert_eq!(Path::new(&res.drums_path), dir.join("raw_stem_drums.wav"));
         assert_eq!(Path::new(&res.bass_path), dir.join("raw_stem_bass.wav"));
         assert_eq!(Path::new(&res.other_path), dir.join("raw_stem_other.wav"));
