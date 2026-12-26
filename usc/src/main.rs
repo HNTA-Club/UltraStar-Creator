@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
-    let arg = std::env::args().nth(1);
-    if arg.as_deref() == Some("--check-bass") {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let flag = args.get(1).and_then(|s| s.to_str());
+    if flag == Some("--check-bass") {
         match usc::audio::BassLibs::load() {
             Ok(libs) => {
                 let (bass, fx) = libs.versions();
@@ -17,10 +18,23 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+    if flag == Some("--split-stems") {
+        let (Some(pcm_wav), Some(stems_dir)) = (args.get(2), args.get(3)) else {
+            eprintln!("Usage: usc --split-stems <pcm_wav> <stems_dir>");
+            std::process::exit(2);
+        };
+        if let Err(err) = usc::stems::run_split_stems_worker(
+            std::path::Path::new(pcm_wav),
+            std::path::Path::new(stems_dir),
+        ) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
-    let initial_audio = arg.map(PathBuf::from).filter(|p| p.is_file());
+    let initial_audio = args.get(1).map(PathBuf::from).filter(|p| p.is_file());
     let options = eframe::NativeOptions {
-        vsync: false,
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]),
         ..Default::default()
     };

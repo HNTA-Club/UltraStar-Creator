@@ -30,9 +30,10 @@ pub fn read_tags(path: &Path) -> Tags {
     if let Ok(tagged) = lofty::read_from_path(path)
         && let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag())
     {
-        tags.artist = tag.artist().map(|s| s.trim().to_string()).unwrap_or_default();
-        tags.title = tag.title().map(|s| s.trim().to_string()).unwrap_or_default();
-        tags.genre = tag.genre().map(|s| s.trim().to_string()).unwrap_or_default();
+        let clean = |s: &str| s.replace(['\r', '\n'], " ").trim().to_string();
+        tags.artist = tag.artist().map(|s| clean(&s)).unwrap_or_default();
+        tags.title = tag.title().map(|s| clean(&s)).unwrap_or_default();
+        tags.genre = tag.genre().map(|s| clean(&s)).unwrap_or_default();
         tags.year = tag
             .year()
             .filter(|&y| y > 0)
@@ -42,7 +43,7 @@ pub fn read_tags(path: &Path) -> Tags {
 
     if (tags.artist.is_empty() || tags.title.is_empty())
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        && let Some((left, right)) = stem.split_once('-')
+        && let Some((left, right)) = stem.split_once(" - ").or_else(|| stem.split_once('-'))
     {
         if tags.artist.is_empty() {
             tags.artist = left.trim().to_string();
@@ -90,6 +91,205 @@ pub fn detect_language(text: &str) -> Option<&'static str> {
     }
 }
 
+pub fn find_master_audio_in_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+
+    let mut audios: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_audio = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp3" | "ogg" | "m4a"));
+        if is_audio {
+            audios.push(path);
+        }
+    }
+
+    if audios.is_empty() {
+        return None;
+    }
+
+    audios.sort_by(|a, b| {
+        let an = a.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        an.to_ascii_lowercase()
+            .cmp(&bn.to_ascii_lowercase())
+            .then_with(|| an.cmp(bn))
+    });
+
+    const STEM_PATTERNS: &[&str] = &[
+        "[vocals]",
+        "[instrumental]",
+        "[voc]",
+        "[inst]",
+        "vocals",
+        "instrumental",
+        "acapella",
+        "accapella",
+        "karaoke",
+        "_inst",
+        "-inst",
+        "vocal",
+        "vox",
+    ];
+    let non_stems: Vec<&PathBuf> = audios
+        .iter()
+        .filter(|p| {
+            let lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            !STEM_PATTERNS.iter().any(|pat| lower.contains(pat))
+        })
+        .collect();
+
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_mp3 = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
+    };
+
+    if !non_stems.is_empty() {
+        if let Some(found) = non_stems.iter().copied().find(|p| {
+            is_mp3(p)
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.to_ascii_lowercase() == dir_name)
+        }) {
+            return Some(found.clone());
+        }
+        if let Some(found) = non_stems.iter().copied().find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase() == dir_name)
+        }) {
+            return Some(found.clone());
+        }
+        if let Some(found) = non_stems.iter().copied().find(|p| is_mp3(p)) {
+            return Some(found.clone());
+        }
+        return non_stems.first().map(|p| (*p).clone());
+    }
+
+    audios.into_iter().next()
+}
+
+pub fn find_ultrastar_txt_in_dir(dir: &Path, master_audio: Option<&Path>) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_txt = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+        if !is_txt {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        const MAX_PREFIX: usize = 16 * 1024;
+        let mut bytes = Vec::new();
+        if std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, MAX_PREFIX as u64),
+            &mut bytes,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        if bytes.len() == MAX_PREFIX {
+            // Avoid splitting a trailing multi-byte UTF-8 character across the read boundary.
+            for trim in 0..=3 {
+                if bytes.len() < trim {
+                    break;
+                }
+                let Some(candidate) = bytes.get(..bytes.len() - trim) else {
+                    break;
+                };
+                match std::str::from_utf8(candidate) {
+                    Ok(_) => {
+                        let new_len = candidate.len();
+                        bytes.truncate(new_len);
+                        break;
+                    }
+                    Err(e) if e.error_len().is_some() => break,
+                    Err(_) => continue,
+                }
+            }
+        }
+        let text = crate::song::decode_txt_bytes(&bytes);
+        if crate::song::is_ultrastar_txt(&text) {
+            candidates.push(path);
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    candidates.sort_by(|a, b| {
+        let an = a.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        an.to_ascii_lowercase()
+            .cmp(&bn.to_ascii_lowercase())
+            .then_with(|| an.cmp(bn))
+    });
+
+    if let Some(audio_stem) = master_audio
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        && let Some(found) = candidates.iter().find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase() == audio_stem)
+        })
+    {
+        return Some(found.clone());
+    }
+
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some(found) = candidates.iter().find(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase() == dir_name)
+    }) {
+        return Some(found.clone());
+    }
+
+    candidates.into_iter().next()
+}
+
 pub fn scan_folder(audio_path: &Path) -> FolderMedia {
     let mut media = FolderMedia::default();
     let Some(dir) = audio_path.parent() else {
@@ -131,8 +331,8 @@ pub fn scan_folder(audio_path: &Path) -> FolderMedia {
 
     media.cover = pick_cover(&media.images);
     media.background = pick_background(&media.images);
-    media.video = find_ci(&media.videos, &["_muted", "[vid]"])
-        .or_else(|| media.videos.first().cloned());
+    media.video =
+        find_ci(&media.videos, &["_muted", "[vid]"]).or_else(|| media.videos.first().cloned());
 
     let main_name = audio_path
         .file_name()
@@ -141,7 +341,14 @@ pub fn scan_folder(audio_path: &Path) -> FolderMedia {
     media.instrumental = pick_audio_match(
         &media.audios,
         main_name,
-        &["instrumental", "karaoke", "[inst]", "inst.", "_inst", "-inst"],
+        &[
+            "instrumental",
+            "karaoke",
+            "[inst]",
+            "inst.",
+            "_inst",
+            "-inst",
+        ],
     );
     media.vocals = pick_audio_match(
         &media.audios,
@@ -209,11 +416,24 @@ pub fn dictionaries_dir() -> Option<PathBuf> {
         }
         candidates.push(exe_dir.to_path_buf());
         candidates.push(exe_dir.join("syllabification"));
+        candidates.push(exe_dir.join("../../../syllabification"));
     }
     candidates.push(PathBuf::from("syllabification"));
+    candidates.push(PathBuf::from("../syllabification"));
 
     candidates.into_iter().find(|dir| has_txt_dictionary(dir))
 }
+
+const KNOWN_DICTIONARIES: &[&str] = &[
+    "English.txt",
+    "French.txt",
+    "German.txt",
+    "Italian.txt",
+    "Polish.txt",
+    "Portuguese.txt",
+    "Spanish.txt",
+    "Swedish.txt",
+];
 
 fn has_txt_dictionary(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -222,9 +442,11 @@ fn has_txt_dictionary(dir: &Path) -> bool {
     entries.flatten().any(|e| {
         let p = e.path();
         p.is_file()
-            && p.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                KNOWN_DICTIONARIES
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(name))
+            })
     })
 }
 
@@ -347,6 +569,18 @@ mod tests {
         let p2 = dir.path().join("track01.mp3");
         fs::write(&p2, b"").unwrap();
         assert_eq!(read_tags(&p2), Tags::default());
+
+        let p3 = dir.path().join("A-ha - Take On Me.mp3");
+        fs::write(&p3, b"").unwrap();
+        assert_eq!(
+            read_tags(&p3),
+            Tags {
+                artist: "A-ha".into(),
+                title: "Take On Me".into(),
+                genre: String::new(),
+                year: String::new(),
+            }
+        );
     }
 
     #[test]
@@ -483,13 +717,86 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let img = image::RgbImage::from_pixel(4, 4, image::Rgb([120, 40, 200]));
         let mut png_bytes = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-            .unwrap();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
 
         let (name, w, h) =
             save_image_as_slot(&png_bytes, dir.path(), "YOASOBI - Idol", ImageSlot::Cover).unwrap();
         assert_eq!(name, "YOASOBI - Idol [CO].jpg");
         assert_eq!((w, h), (4, 4));
         assert!(dir.path().join(&name).is_file());
+    }
+
+    #[test]
+    fn has_txt_dictionary_ignores_unrelated_txt_files() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("changes.txt"), b"notes").unwrap();
+        assert!(!has_txt_dictionary(dir.path()));
+
+        fs::write(dir.path().join("English.txt"), "no•thing").unwrap();
+        assert!(has_txt_dictionary(dir.path()));
+    }
+
+    #[test]
+    fn find_master_audio_in_dir_skips_stems_and_prefers_folder_match() {
+        let tmp = TempDir::new().unwrap();
+        let song_dir = tmp.path().join("YOASOBI - Idol");
+        fs::create_dir_all(&song_dir).unwrap();
+        assert_eq!(find_master_audio_in_dir(&song_dir), None);
+
+        for name in [
+            "YOASOBI - Idol [Instrumental].mp3",
+            "YOASOBI - Idol [Vocals].mp3",
+            "YOASOBI - Idol_muted.mp4",
+            "alt.ogg",
+            "YOASOBI - Idol.mp3",
+        ] {
+            fs::write(song_dir.join(name), b"").unwrap();
+        }
+        assert_eq!(
+            find_master_audio_in_dir(&song_dir),
+            Some(song_dir.join("YOASOBI - Idol.mp3"))
+        );
+
+        let other = tmp.path().join("Different Name");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("song [Vocals].mp3"), b"").unwrap();
+        fs::write(other.join("track.m4a"), b"").unwrap();
+        fs::write(other.join("mix.mp3"), b"").unwrap();
+        assert_eq!(
+            find_master_audio_in_dir(&other),
+            Some(other.join("mix.mp3"))
+        );
+    }
+
+    #[test]
+    fn find_ultrastar_txt_in_dir_ignores_plain_txt_and_prefers_audio_match() {
+        let tmp = TempDir::new().unwrap();
+        let song_dir = tmp.path().join("Artist - Song");
+        fs::create_dir_all(&song_dir).unwrap();
+
+        fs::write(
+            song_dir.join("notes.txt"),
+            "just plain notes\nnot ultrastar\n",
+        )
+        .unwrap();
+        assert_eq!(find_ultrastar_txt_in_dir(&song_dir, None), None);
+
+        let us_body = "#TITLE:Song\n#ARTIST:Artist\n#BPM:300\n#GAP:0\n: 0 2 0 Hi\nE\n";
+        fs::write(song_dir.join("aaa.txt"), us_body).unwrap();
+        fs::write(song_dir.join("Artist - Song.txt"), us_body).unwrap();
+        fs::write(song_dir.join("custom.txt"), us_body).unwrap();
+
+        assert_eq!(
+            find_ultrastar_txt_in_dir(&song_dir, Some(&song_dir.join("custom.mp3"))),
+            Some(song_dir.join("custom.txt"))
+        );
+        assert_eq!(
+            find_ultrastar_txt_in_dir(&song_dir, None),
+            Some(song_dir.join("Artist - Song.txt"))
+        );
     }
 }

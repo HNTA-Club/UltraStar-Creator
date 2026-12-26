@@ -1,27 +1,27 @@
 use eframe::egui;
 
 use crate::app::lyrics::{role_accent, role_tint};
-use crate::app::{MonitorTrack, PlaybackState, format_time, is_play_enabled};
+use crate::app::{MOD_LABEL, MonitorTrack, PlaybackState, format_time, is_play_enabled};
 use crate::lyrics::Role;
 use crate::tapping::{Filter, Session};
 
 #[derive(Default)]
-pub struct TapActions {
-    pub toggle_play: bool,
-    pub stop: bool,
-    pub reset: bool,
-    pub seek_s: Option<f64>,
-    pub speed_changed: bool,
-    pub monitor_changed: Option<MonitorTrack>,
-    pub filter_changed: Option<Filter>,
-    pub tap_press: bool,
-    pub tap_release: bool,
-    pub undo: bool,
-    pub undo_row: bool,
-    pub save: bool,
+pub(super) struct TapActions {
+    pub(super) toggle_play: bool,
+    pub(super) stop: bool,
+    pub(super) reset: bool,
+    pub(super) seek_s: Option<f64>,
+    pub(super) speed_changed: bool,
+    pub(super) monitor_changed: Option<MonitorTrack>,
+    pub(super) filter_changed: Option<Filter>,
+    pub(super) tap_press: bool,
+    pub(super) tap_release: bool,
+    pub(super) undo: bool,
+    pub(super) undo_row: bool,
+    pub(super) save: bool,
 }
 
-pub const fn filter_label(filter: Filter) -> &'static str {
+pub(super) const fn filter_label(filter: Filter) -> &'static str {
     match filter {
         Filter::All => "All Singers",
         Filter::P1AndBoth => "P1 + Both",
@@ -32,8 +32,8 @@ pub const fn filter_label(filter: Filter) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn show(
+#[expect(clippy::too_many_arguments, reason = "immediate-mode egui panel state")]
+pub(super) fn show(
     ui: &mut egui::Ui,
     state: PlaybackState,
     bass_ok: bool,
@@ -66,9 +66,9 @@ pub fn show(
 
     ui.horizontal(|ui| {
         let play_lbl = if state == PlaybackState::Playing {
-            "Pause (Ctrl+P)"
+            format!("Pause ({MOD_LABEL}+P)")
         } else {
-            "Play (Ctrl+P)"
+            format!("Play ({MOD_LABEL}+P)")
         };
         if ui
             .add_enabled(play_enabled, egui::Button::new(play_lbl))
@@ -83,7 +83,10 @@ pub fn show(
             actions.stop = true;
         }
         if ui
-            .add_enabled(can_reset, egui::Button::new("Reset (Ctrl+R)"))
+            .add_enabled(
+                can_reset,
+                egui::Button::new(format!("Reset ({MOD_LABEL}+R)")),
+            )
             .clicked()
         {
             actions.reset = true;
@@ -169,7 +172,10 @@ pub fn show(
                             Filter::P2Only,
                             Filter::BothOnly,
                         ] {
-                            if ui.selectable_value(&mut selected, f, filter_label(f)).changed() {
+                            if ui
+                                .selectable_value(&mut selected, f, filter_label(f))
+                                .changed()
+                            {
                                 actions.filter_changed = Some(selected);
                             }
                         }
@@ -232,7 +238,10 @@ pub fn show(
 
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(has_audio && !output_text.is_empty(), egui::Button::new("Save .txt (Ctrl+S)"))
+            .add_enabled(
+                has_audio && !output_text.is_empty(),
+                egui::Button::new(format!("Save .txt ({MOD_LABEL}+S)")),
+            )
             .clicked()
         {
             actions.save = true;

@@ -1,9 +1,9 @@
 use eframe::egui;
 use egui::text::{LayoutJob, LayoutSection, TextFormat};
 
+use crate::app::header::SONGS_LANGUAGES;
 use crate::app::{PreviewState, format_time};
 use crate::lyrics::Role;
-use crate::romaji::{HatsuonMode, LongVowelMode, RomajiConfig};
 use crate::tapping::Session;
 
 pub const fn role_tag(role: Role) -> &'static str {
@@ -62,7 +62,10 @@ pub fn toggle_role_on_lines(
     char_range: (usize, usize),
     role: Role,
 ) -> (String, (usize, usize)) {
-    let (sel_start, sel_end) = (char_range.0.min(char_range.1), char_range.0.max(char_range.1));
+    let (sel_start, sel_end) = (
+        char_range.0.min(char_range.1),
+        char_range.0.max(char_range.1),
+    );
     let lines: Vec<&str> = text.split('\n').collect();
 
     let mut line_bounds = Vec::with_capacity(lines.len());
@@ -123,18 +126,25 @@ pub fn toggle_role_on_lines(
 
 #[derive(Default)]
 pub struct LyricsActions {
-    pub open_file: bool,
     pub paste: bool,
     pub syllabify: bool,
-    pub split_jp_romaji: bool,
     pub preview_toggle: bool,
     pub preview_seek_s: Option<f64>,
     pub text_changed: bool,
+    pub language_changed: bool,
     pub assign_role: Option<Role>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn show(
+fn language_mode_label(lang: &str) -> &str {
+    match lang.trim() {
+        "" => "Auto-detect",
+        "Japanese" => "Japanese / Romaji",
+        other => other,
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "immediate-mode egui panel state")]
+pub(super) fn show(
     ui: &mut egui::Ui,
     lyrics_text: &mut String,
     font_size: &mut f32,
@@ -148,7 +158,7 @@ pub fn show(
     preview_pos_s: f64,
     duration_s: f64,
     active_session: Option<&Session>,
-    romaji_cfg: &mut RomajiConfig,
+    language: &mut String,
 ) -> LyricsActions {
     let mut actions = LyricsActions::default();
 
@@ -190,78 +200,56 @@ pub fn show(
     // Lyrics toolbar
     ui.horizontal(|ui| {
         ui.add_enabled_ui(!locked, |ui| {
-            if ui.button("Open .txt...").clicked() {
-                actions.open_file = true;
-            }
-            if ui.button("Paste").clicked() {
+            if ui
+                .button("Paste")
+                .on_hover_text("Paste lyrics from clipboard")
+                .clicked()
+            {
                 actions.paste = true;
             }
             ui.separator();
             if ui
                 .button("Split Syllables")
-                .on_hover_text(
-                    "Split lyrics into syllables using Song Language (Japanese/Romaji mora splitter for Japanese, dictionary for other languages)",
-                )
+                .on_hover_text("Split lyrics into syllables using the selected language/mode")
                 .clicked()
             {
                 actions.syllabify = true;
             }
-            ui.menu_button("Options ▾", |ui| {
-                ui.label(egui::RichText::new("Japanese / Romaji Split Options").strong());
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Split char:");
-                    ui.selectable_value(&mut romaji_cfg.split_char, '•', "• (Bullet)");
-                    ui.selectable_value(&mut romaji_cfg.split_char, '+', "+ (Plus)");
+            egui::ComboBox::from_id_salt("lyrics_split_language")
+                .selected_text(language_mode_label(language))
+                .width(145.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(language, String::new(), "Auto-detect")
+                        .changed()
+                    {
+                        actions.language_changed = true;
+                    }
+                    if ui
+                        .selectable_value(language, "Japanese".to_string(), "Japanese / Romaji")
+                        .changed()
+                    {
+                        actions.language_changed = true;
+                    }
+                    if ui
+                        .selectable_value(language, "English".to_string(), "English")
+                        .changed()
+                    {
+                        actions.language_changed = true;
+                    }
+                    for &item in SONGS_LANGUAGES {
+                        if matches!(item, "" | "Japanese" | "English") {
+                            continue;
+                        }
+                        if ui
+                            .selectable_value(language, item.to_string(), item)
+                            .changed()
+                        {
+                            actions.language_changed = true;
+                        }
+                    }
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Long vowels:");
-                    ui.selectable_value(
-                        &mut romaji_cfg.long_vowels,
-                        LongVowelMode::Ascii,
-                        "ASCII (tou)",
-                    );
-                    ui.selectable_value(
-                        &mut romaji_cfg.long_vowels,
-                        LongVowelMode::Double,
-                        "Double (too)",
-                    );
-                    ui.selectable_value(
-                        &mut romaji_cfg.long_vowels,
-                        LongVowelMode::Macron,
-                        "Macron (tō)",
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Hatsuon (ん):");
-                    ui.selectable_value(
-                        &mut romaji_cfg.hatsuon,
-                        HatsuonMode::Attach,
-                        "Attach (shin)",
-                    );
-                    ui.selectable_value(
-                        &mut romaji_cfg.hatsuon,
-                        HatsuonMode::Standalone,
-                        "Standalone (shi•n)",
-                    );
-                });
-                ui.checkbox(
-                    &mut romaji_cfg.merge_diphthongs,
-                    "Merge diphthongs (tai•you, se•kai)",
-                );
-                ui.checkbox(&mut romaji_cfg.strict_mora, "Strict mora (split ー)");
-                ui.separator();
-                if ui
-                    .button("Split as Japanese / Romaji")
-                    .on_hover_text(
-                        "Force Japanese / Romaji mora splitting even if Song Language isn't set to Japanese yet",
-                    )
-                    .clicked()
-                {
-                    actions.split_jp_romaji = true;
-                    ui.close();
-                }
-            });
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("A+").clicked() {
@@ -344,12 +332,7 @@ fn role_button(ui: &mut egui::Ui, label: &str, role: Role) -> egui::Response {
     ui.add(egui::Button::new(egui::RichText::new(label).color(accent)))
 }
 
-fn show_teleprompter(
-    ui: &mut egui::Ui,
-    session: &Session,
-    is_duet: bool,
-    font_size: &mut f32,
-) {
+fn show_teleprompter(ui: &mut egui::Ui, session: &Session, is_duet: bool, font_size: &mut f32) {
     ui.horizontal(|ui| {
         ui.heading("Tapping Teleprompter");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -449,7 +432,7 @@ fn show_teleprompter(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "immediate-mode egui panel state")]
 fn build_teleprompter_row_job(
     indices: &[usize],
     syls: &[crate::lyrics::Syllable],
@@ -547,7 +530,11 @@ fn build_teleprompter_row_job(
                 byte_range: start..job.text.len(),
                 format: TextFormat {
                     font_id: font_id.clone(),
-                    color: if is_current_row { active_row_fg } else { muted_fg },
+                    color: if is_current_row {
+                        active_row_fg
+                    } else {
+                        muted_fg
+                    },
                     background: egui::Color32::TRANSPARENT,
                     ..Default::default()
                 },
@@ -624,10 +611,7 @@ fn build_lyrics_layout(
         } else {
             let bg = role_tint(role, dark);
             let accent = role_accent(role);
-            let tag_end_in_line = line
-                .find(']')
-                .map_or(0, |i| i + 1)
-                .min(line.len());
+            let tag_end_in_line = line.find(']').map_or(0, |i| i + 1).min(line.len());
 
             if tag_end_in_line > 0 {
                 job.sections.push(LayoutSection {
@@ -700,7 +684,13 @@ mod tests {
         );
         assert_eq!(job.text, "The ma•gi•cal po•tion");
         // Section 0 is "The" (highlighted), Section 1 is " " (transparent background)
-        assert_ne!(job.sections[0].format.background, egui::Color32::TRANSPARENT);
-        assert_eq!(job.sections[1].format.background, egui::Color32::TRANSPARENT);
+        assert_ne!(
+            job.sections[0].format.background,
+            egui::Color32::TRANSPARENT
+        );
+        assert_eq!(
+            job.sections[1].format.background,
+            egui::Color32::TRANSPARENT
+        );
     }
 }

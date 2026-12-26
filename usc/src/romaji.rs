@@ -6,13 +6,6 @@ use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RomajiSystem {
-    Hepburn,
-    Kunrei,
-    Nippon,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LongVowelMode {
     Ascii,
     Double,
@@ -25,21 +18,13 @@ pub enum HatsuonMode {
     Standalone,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LatinCase {
-    Original,
-    Uppercase,
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RomajiConfig {
     pub split_char: char,
-    pub system: RomajiSystem,
     pub long_vowels: LongVowelMode,
     pub strict_mora: bool,
     pub merge_diphthongs: bool,
     pub hatsuon: HatsuonMode,
-    pub latin_case: LatinCase,
     pub capitalize_first_word: bool,
 }
 
@@ -47,12 +32,10 @@ impl Default for RomajiConfig {
     fn default() -> Self {
         Self {
             split_char: '•',
-            system: RomajiSystem::Hepburn,
             long_vowels: LongVowelMode::Ascii,
             strict_mora: false,
             merge_diphthongs: true,
             hatsuon: HatsuonMode::Attach,
-            latin_case: LatinCase::Original,
             capitalize_first_word: true,
         }
     }
@@ -74,6 +57,8 @@ pub const fn is_japanese_char(c: char) -> bool {
             | '\u{4E00}'..='\u{9FFF}'
             | '\u{3400}'..='\u{4DBF}'
             | '\u{31F0}'..='\u{31FF}'
+            | '\u{3005}'
+            | '\u{3006}'
     )
 }
 
@@ -86,7 +71,10 @@ static SEGMENTER: OnceLock<Segmenter> = OnceLock::new();
 fn get_segmenter() -> &'static Segmenter {
     SEGMENTER.get_or_init(|| {
         // TODO: Remove this expect
-        #[expect(clippy::expect_used, reason = "Expecting here is ok. Needs a refactor to be removed.")]
+        #[expect(
+            clippy::expect_used,
+            reason = "Expecting here is ok. Needs a refactor to be removed."
+        )]
         let dictionary =
             load_dictionary("embedded://ipadic").expect("embedded IPADIC dictionary must load");
         Segmenter::new(Mode::Normal, dictionary, None)
@@ -126,7 +114,12 @@ pub fn analyze_japanese_text(text: &str) -> Vec<JapaneseWord> {
 
     let segmenter = get_segmenter();
     let Ok(mut tokens) = segmenter.segment(Cow::Borrowed(text)) else {
-        return Vec::new();
+        return vec![JapaneseWord {
+            surface: text.to_owned(),
+            reading: text.to_owned(),
+            pos: "UNK".into(),
+            is_particle: false,
+        }];
     };
     if tokens.is_empty() {
         return Vec::new();
@@ -383,46 +376,8 @@ fn hepburn_lookup(mora: &str) -> Option<&'static str> {
     })
 }
 
-fn kunrei_override(mora: &str) -> Option<&'static str> {
-    Some(match mora {
-        "し" | "シ" => "si",
-        "ち" | "チ" => "ti",
-        "つ" | "ツ" => "tu",
-        "ふ" | "フ" => "hu",
-        "じ" | "ジ" | "ぢ" | "ヂ" => "zi",
-        "づ" | "ヅ" => "zu",
-        "しゃ" | "シャ" => "sya",
-        "しゅ" | "シュ" => "syu",
-        "しょ" | "ショ" => "syo",
-        "ちゃ" | "チャ" => "tya",
-        "ちゅ" | "チュ" => "tyu",
-        "ちょ" | "チョ" => "tyo",
-        "じゃ" | "ジャ" | "ぢゃ" | "ヂャ" => "zya",
-        "じゅ" | "ジュ" | "ぢゅ" | "ヂュ" => "zyu",
-        "じょ" | "ジョ" | "ぢょ" | "ヂョ" => "zyo",
-        _ => return None,
-    })
-}
-
-fn nippon_override(mora: &str) -> Option<&'static str> {
-    Some(match mora {
-        "ぢ" | "ヂ" => "di",
-        "づ" | "ヅ" => "du",
-        "ぢゃ" | "ヂャ" => "dya",
-        "ぢゅ" | "ヂュ" => "dyu",
-        "ぢょ" | "ヂョ" => "dyo",
-        "を" | "ヲ" => "wo",
-        _ => return kunrei_override(mora),
-    })
-}
-
-pub fn get_mora_romaji(mora: &str, system: RomajiSystem) -> String {
-    let found = match system {
-        RomajiSystem::Hepburn => hepburn_lookup(mora),
-        RomajiSystem::Kunrei => kunrei_override(mora).or_else(|| hepburn_lookup(mora)),
-        RomajiSystem::Nippon => nippon_override(mora).or_else(|| hepburn_lookup(mora)),
-    };
-    found.unwrap_or(mora).to_owned()
+pub fn get_mora_romaji(mora: &str) -> String {
+    hepburn_lookup(mora).unwrap_or(mora).to_owned()
 }
 
 fn is_known_digraph(two_chars: &str) -> bool {
@@ -524,16 +479,15 @@ pub fn split_kana_to_morae(kana_text: &str, cfg: &RomajiConfig) -> Vec<String> {
         // Sokuon (っ / ッ)
         if unit == "っ" || unit == "ッ" {
             if let Some(next_unit) = units.next() {
-                let next_romaji = get_mora_romaji(next_unit, cfg.system);
+                let next_romaji = get_mora_romaji(next_unit);
 
-                let geminated =
-                    if next_romaji.starts_with("ch") && cfg.system == RomajiSystem::Hepburn {
-                        format!("t{next_romaji}")
-                    } else if let Some(first) = next_romaji.chars().next() {
-                        format!("{first}{next_romaji}")
-                    } else {
-                        next_romaji
-                    };
+                let geminated = if next_romaji.starts_with("ch") {
+                    format!("t{next_romaji}")
+                } else if let Some(first) = next_romaji.chars().next() {
+                    format!("{first}{next_romaji}")
+                } else {
+                    next_romaji
+                };
                 morae.push(geminated);
             } else {
                 if let Some(last) = morae.last_mut() {
@@ -548,10 +502,7 @@ pub fn split_kana_to_morae(kana_text: &str, cfg: &RomajiConfig) -> Vec<String> {
         // Choonpu (ー)
         if unit == "ー" {
             if cfg.strict_mora {
-                let prev_vowel = morae
-                    .last()
-                    .and_then(|s| terminal_vowel(s))
-                    .unwrap_or('a');
+                let prev_vowel = morae.last().and_then(|s| terminal_vowel(s)).unwrap_or('a');
                 morae.push(prev_vowel.to_string());
             } else if let Some(last) = morae.last_mut() {
                 *last = elongate_vowel(last, cfg.long_vowels);
@@ -565,7 +516,7 @@ pub fn split_kana_to_morae(kana_text: &str, cfg: &RomajiConfig) -> Vec<String> {
         if unit == "ん" || unit == "ン" {
             let mut needs_apostrophe = false;
             if let Some(next_unit) = units.peek() {
-                let peek_romaji = get_mora_romaji(next_unit, cfg.system);
+                let peek_romaji = get_mora_romaji(next_unit);
                 if let Some(first) = peek_romaji.chars().next()
                     && matches!(first, 'a' | 'e' | 'i' | 'o' | 'u' | 'y')
                 {
@@ -585,11 +536,15 @@ pub fn split_kana_to_morae(kana_text: &str, cfg: &RomajiConfig) -> Vec<String> {
             continue;
         }
 
-        let romaji = get_mora_romaji(unit, cfg.system);
+        let romaji = get_mora_romaji(unit);
 
-        if matches!(cfg.long_vowels, LongVowelMode::Macron | LongVowelMode::Double)
+        if !cfg.strict_mora
+            && matches!(
+                cfg.long_vowels,
+                LongVowelMode::Macron | LongVowelMode::Double
+            )
             && let Some(last) = morae.last_mut()
-            && let Some(prev_vowel) = terminal_vowel(last)
+            && let Some(prev_vowel) = last.chars().last().and_then(base_vowel)
             && ((prev_vowel == 'o' && matches!(unit, "う" | "ウ" | "お" | "オ"))
                 || (prev_vowel == 'u' && matches!(unit, "う" | "ウ"))
                 || (prev_vowel == 'e' && matches!(unit, "え" | "エ"))
@@ -622,8 +577,7 @@ fn merge_mora_diphthongs(morae: Vec<String>) -> Vec<String> {
         {
             let nxt = nxt.as_str();
             if let Some(last_char) = current.chars().last().map(|c| c.to_ascii_lowercase()) {
-                if nxt.eq_ignore_ascii_case("i")
-                    && matches!(last_char, 'a' | 'e' | 'o' | 'u' | 'i')
+                if nxt.eq_ignore_ascii_case("i") && matches!(last_char, 'a' | 'e' | 'o' | 'u' | 'i')
                 {
                     merged.push(format!("{current}{nxt}"));
                     morae.next();
@@ -652,40 +606,76 @@ fn merge_mora_diphthongs(morae: Vec<String>) -> Vec<String> {
 
 const fn lower_romaji_char(c: char) -> char {
     match c {
-        'Ā' => 'ā',
-        'Ī' => 'ī',
-        'Ū' => 'ū',
-        'Ē' => 'ē',
-        'Ō' => 'ō',
+        'Ā' | 'Â' | 'â' => 'ā',
+        'Ī' | 'Î' | 'î' => 'ī',
+        'Ū' | 'Û' | 'û' => 'ū',
+        'Ē' | 'Ê' | 'ê' => 'ē',
+        'Ō' | 'Ô' | 'ô' => 'ō',
+        '’' => '\'',
         other => other.to_ascii_lowercase(),
     }
 }
 
 const fn is_romaji_letter(c: char) -> bool {
-    c.is_ascii_alphabetic() || matches!(c, 'ā' | 'ī' | 'ū' | 'ē' | 'ō' | 'Ā' | 'Ī' | 'Ū' | 'Ē' | 'Ō')
+    c.is_ascii_alphabetic()
+        || matches!(
+            c,
+            'ā' | 'ī'
+                | 'ū'
+                | 'ē'
+                | 'ō'
+                | 'Ā'
+                | 'Ī'
+                | 'Ū'
+                | 'Ē'
+                | 'Ō'
+                | 'â'
+                | 'î'
+                | 'û'
+                | 'ê'
+                | 'ô'
+                | 'Â'
+                | 'Î'
+                | 'Û'
+                | 'Ê'
+                | 'Ô'
+        )
 }
 
 const fn base_vowel_preserving_case(c: char) -> Option<char> {
     match c {
-        'ā' => Some('a'),
-        'ī' => Some('i'),
-        'ū' => Some('u'),
-        'ē' => Some('e'),
-        'ō' => Some('o'),
-        'Ā' => Some('A'),
-        'Ī' => Some('I'),
-        'Ū' => Some('U'),
-        'Ē' => Some('E'),
-        'Ō' => Some('O'),
+        'ā' | 'â' => Some('a'),
+        'ī' | 'î' => Some('i'),
+        'ū' | 'û' => Some('u'),
+        'ē' | 'ê' => Some('e'),
+        'ō' | 'ô' => Some('o'),
+        'Ā' | 'Â' => Some('A'),
+        'Ī' | 'Î' => Some('I'),
+        'Ū' | 'Û' => Some('U'),
+        'Ē' | 'Ê' => Some('E'),
+        'Ō' | 'Ô' => Some('O'),
         _ => None,
     }
 }
 
+const fn macron_preserving_case(base_v: char) -> char {
+    match base_v {
+        'a' => 'ā',
+        'i' => 'ī',
+        'u' => 'ū',
+        'e' => 'ē',
+        'o' => 'ō',
+        'A' => 'Ā',
+        'I' => 'Ī',
+        'U' => 'Ū',
+        'E' => 'Ē',
+        'O' => 'Ō',
+        other => other,
+    }
+}
+
 const fn is_lower_vowel(c: char) -> bool {
-    matches!(
-        c,
-        'a' | 'i' | 'u' | 'e' | 'o' | 'ā' | 'ī' | 'ū' | 'ē' | 'ō'
-    )
+    matches!(c, 'a' | 'i' | 'u' | 'e' | 'o' | 'ā' | 'ī' | 'ū' | 'ē' | 'ō')
 }
 
 fn match_hepburn_onset(slice: &[char]) -> Option<usize> {
@@ -712,7 +702,7 @@ fn match_hepburn_onset(slice: &[char]) -> Option<usize> {
     {
         // Doubled consonant before yoon digraph: e.g. kkya, ppyo, ggyu, jja? (jj only valid as jja/jji/jju/jjo? Hepburn usually has j + vowel)
         if *third == 'y'
-            && matches!(rest.first(), Some('a' | 'u' | 'o'))
+            && matches!(rest.first(), Some('a' | 'u' | 'o' | 'ā' | 'ū' | 'ō'))
             && matches!(doubled, 'k' | 'g' | 'p' | 'b' | 'm' | 'r')
         {
             return Some(3);
@@ -790,7 +780,7 @@ pub fn split_romaji_word_to_morae(word: &str, cfg: &RomajiConfig) -> Option<Vec<
     let orig_chars: Vec<char> = word.chars().collect();
     if orig_chars
         .iter()
-        .any(|&c| !is_romaji_letter(c) && c != '\'')
+        .any(|&c| !is_romaji_letter(c) && !matches!(c, '\'' | '’'))
     {
         return None;
     }
@@ -808,13 +798,44 @@ pub fn split_romaji_word_to_morae(word: &str, cfg: &RomajiConfig) -> Option<Vec<
     let push_mora_slice = |morae: &mut Vec<String>, start: usize, end: usize| -> Option<()> {
         let chars = orig_chars.get(start..end)?;
         let (&last_orig, prefix) = chars.split_last()?;
-        if cfg.strict_mora
-            && let Some(expanded_v) = base_vowel_preserving_case(last_orig)
-        {
+        if let Some(base_v) = base_vowel_preserving_case(last_orig) {
+            let upper_second = last_orig.is_uppercase()
+                && ((chars.len() > 1 && prefix.first().is_some_and(|c| c.is_uppercase()))
+                    || orig_chars.get(end).is_some_and(|c| c.is_uppercase()));
+            let second_double = if upper_second {
+                base_v.to_ascii_uppercase()
+            } else {
+                base_v.to_ascii_lowercase()
+            };
+            let second_ascii = if matches!(base_v, 'o' | 'O') {
+                if upper_second { 'U' } else { 'u' }
+            } else {
+                second_double
+            };
+
             let mut base: String = prefix.iter().collect();
-            base.push(expanded_v);
-            morae.push(base);
-            morae.push(expanded_v.to_string());
+            if cfg.strict_mora {
+                base.push(base_v);
+                morae.push(base);
+                morae.push(second_double.to_string());
+                return Some(());
+            }
+            match cfg.long_vowels {
+                LongVowelMode::Macron => {
+                    base.push(macron_preserving_case(base_v));
+                    morae.push(base);
+                }
+                LongVowelMode::Double => {
+                    base.push(base_v);
+                    base.push(second_double);
+                    morae.push(base);
+                }
+                LongVowelMode::Ascii => {
+                    base.push(base_v);
+                    morae.push(base);
+                    morae.push(second_ascii.to_string());
+                }
+            }
         } else {
             morae.push(chars.iter().collect());
         }
@@ -837,12 +858,14 @@ pub fn split_romaji_word_to_morae(word: &str, cfg: &RomajiConfig) -> Option<Vec<
         // Moraic n': "n'" before vowel or 'y' (or end of word)
         if current == 'n'
             && lower_chars.get(i + 1) == Some(&'\'')
-            && lower_chars.get(i + 2).is_none_or(|&ch| is_lower_vowel(ch) || ch == 'y')
+            && lower_chars
+                .get(i + 2)
+                .is_none_or(|&ch| is_lower_vowel(ch) || ch == 'y')
         {
             let slice_str: String = orig_chars.get(i..i + 2)?.iter().collect();
             if cfg.hatsuon == HatsuonMode::Attach
                 && let Some(last) = morae.last_mut()
-                && !last.ends_with('\'')
+                && !last.ends_with(['\'', '’'])
             {
                 last.push_str(&slice_str);
             } else {
@@ -854,12 +877,14 @@ pub fn split_romaji_word_to_morae(word: &str, cfg: &RomajiConfig) -> Option<Vec<
 
         // Moraic n before consonant or end of word
         if current == 'n'
-            && lower_chars.get(i + 1).is_none_or(|&ch| !is_lower_vowel(ch) && ch != 'y')
+            && lower_chars
+                .get(i + 1)
+                .is_none_or(|&ch| !is_lower_vowel(ch) && ch != 'y')
         {
             let n_char: String = orig_chars.get(i..i + 1)?.iter().collect();
             if cfg.hatsuon == HatsuonMode::Attach
                 && let Some(last) = morae.last_mut()
-                && !last.ends_with('\'')
+                && !last.ends_with(['\'', '’'])
             {
                 last.push_str(&n_char);
             } else {
@@ -897,13 +922,13 @@ pub fn split_romaji_word_to_morae(word: &str, cfg: &RomajiConfig) -> Option<Vec<
 const ENGLISH_ONLY_SKIP: &[&str] = &[
     "are", "awake", "bake", "bare", "base", "before", "bite", "bode", "bone", "bore", "cage",
     "code", "cope", "cube", "damage", "daze", "done", "dope", "dose", "dude", "dune", "erase",
-    "fade", "fake", "fame", "fare", "fate", "fine", "fire", "fuse", "game", "gate", "gaze",
-    "gone", "here", "heroine", "hide", "hire", "home", "hope", "hose", "huge", "image", "jade",
-    "joke", "june", "kite", "maze", "mere", "mirage", "mode", "mope", "more", "muse", "nine",
-    "node", "none", "nope", "nose", "note", "nude", "one", "page", "parade", "poke", "pope",
-    "pose", "pure", "rage", "rate", "ride", "rode", "rope", "rose", "rude", "rune", "sage",
-    "same", "some", "sure", "tone", "tore", "tube", "tune", "use", "wade", "wage", "wide",
-    "wine", "wire", "woke", "wore", "zone",
+    "fade", "fake", "fame", "fare", "fate", "fine", "fire", "fuse", "game", "gate", "gaze", "gone",
+    "here", "heroine", "hide", "hire", "home", "hope", "hose", "huge", "image", "jade", "joke",
+    "june", "kite", "maze", "mere", "mirage", "mode", "mope", "more", "muse", "nine", "node",
+    "none", "nope", "nose", "note", "nude", "one", "page", "parade", "poke", "pope", "pose",
+    "pure", "rage", "rate", "ride", "rode", "rope", "rose", "rude", "rune", "sage", "same", "some",
+    "sure", "tone", "tore", "tube", "tune", "use", "wade", "wage", "wide", "wine", "wire", "woke",
+    "wore", "zone",
 ];
 
 const AMBIGUOUS_EN_JP: &[&str] = &[
@@ -913,18 +938,6 @@ const AMBIGUOUS_EN_JP: &[&str] = &[
 fn is_in_word_list(word: &str, list: &[&str]) -> bool {
     let lower = word.to_ascii_lowercase();
     list.binary_search(&lower.as_str()).is_ok()
-}
-
-pub fn split_morae(text: &str, cfg: &RomajiConfig) -> Vec<Vec<String>> {
-    let words = analyze_japanese_text(text);
-    let mut out = Vec::new();
-    for w in words {
-        let morae = split_kana_to_morae(&w.reading, cfg);
-        if !morae.is_empty() {
-            out.push(morae);
-        }
-    }
-    out
 }
 
 fn normalize_fullwidth_punct(input: &str) -> String {
@@ -979,7 +992,7 @@ fn tokenize_mixed_line(s: &str) -> Vec<LineToken> {
                 if is_latin_token_char(next) {
                     word.push(next);
                     chars.next();
-                } else if matches!(next, '•' | '+' | '\'')
+                } else if matches!(next, '•' | '+' | '\'' | '’')
                     && chars.clone().nth(1).is_some_and(is_latin_token_char)
                 {
                     word.push(next);
@@ -987,9 +1000,9 @@ fn tokenize_mixed_line(s: &str) -> Vec<LineToken> {
                     if let Some(ch) = chars.next() {
                         word.push(ch);
                     }
-                } else if next == '\''
+                } else if matches!(next, '\'' | '’')
                     && chars.clone().nth(1).is_none_or(|ch| !ch.is_alphabetic())
-                    && !word.contains('\'')
+                    && !word.contains(['\'', '’'])
                 {
                     word.push(next);
                     chars.next();
@@ -1043,11 +1056,7 @@ pub fn convert_line(line: &str, cfg: &RomajiConfig) -> String {
                 output_parts.push(jp_parts.join(" "));
             }
             LineToken::AsciiWord(w) => {
-                if cfg.latin_case == LatinCase::Uppercase {
-                    output_parts.push(w.to_uppercase());
-                } else {
-                    output_parts.push(w);
-                }
+                output_parts.push(w);
             }
             LineToken::Whitespace(_) => {
                 output_parts.push(" ".to_owned());
@@ -1069,12 +1078,8 @@ pub fn convert_line(line: &str, cfg: &RomajiConfig) -> String {
             }
         } else {
             // Remove space immediately before closing/terminal punctuation ? ! , . ) ]
-            if prev_space && matches!(ch, '?' | '!' | ',' | '.' | ')' | ']') {
+            if collapsed.ends_with(' ') && matches!(ch, '?' | '!' | ',' | '.' | ')' | ']') {
                 collapsed.pop();
-            }
-            // Prevent space right after opening parenthesis ( or [
-            if !collapsed.is_empty() && matches!(collapsed.chars().last(), Some('(' | '[')) && ch == ' ' {
-                continue;
             }
             collapsed.push(ch);
             prev_space = matches!(ch, '(' | '[');
@@ -1106,32 +1111,19 @@ pub fn convert_line(line: &str, cfg: &RomajiConfig) -> String {
 
 fn split_duet_tag(line: &str) -> (&str, &str) {
     let trimmed = line.trim_start();
-    for tag in ["[P1]", "[p1]", "[P2]", "[p2]", "[Both]", "[both]", "[BOTH]"] {
-        if let Some(rest) = trimmed.strip_prefix(tag) {
-            let prefix_len = line.len() - rest.trim_start().len();
-            let (prefix, _) = line.split_at(prefix_len);
-            return (prefix, rest.trim_start());
-        }
+    if let Some(after_open) = trimmed.strip_prefix('[')
+        && let Some((tag, after_close)) = after_open.split_once(']')
+        && (tag.eq_ignore_ascii_case("p1")
+            || tag.eq_ignore_ascii_case("p2")
+            || tag.eq_ignore_ascii_case("both")
+            || tag.eq_ignore_ascii_case("all"))
+    {
+        let rest = after_close.trim_start();
+        let prefix_len = line.len() - rest.len();
+        let (prefix, _) = line.split_at(prefix_len);
+        return (prefix, rest);
     }
     ("", line)
-}
-
-pub fn convert_text(text: &str, cfg: &RomajiConfig) -> String {
-    let mut out_lines = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            out_lines.push(String::new());
-        } else if contains_japanese(line) {
-            out_lines.push(convert_line(line, cfg));
-        } else {
-            out_lines.push(line.to_owned());
-        }
-    }
-    let mut res = out_lines.join("\n");
-    if text.ends_with('\n') {
-        res.push('\n');
-    }
-    res
 }
 
 fn line_has_english_context(tokens: &[LineToken], cfg: &RomajiConfig) -> bool {
@@ -1257,8 +1249,14 @@ mod tests {
         for invalid in ["", "'", "k", "tch", "ka''"] {
             assert_eq!(split_romaji_word_to_morae(invalid, &cfg), None, "{invalid}");
         }
-        assert_eq!(split_romaji_word_to_morae("n'", &cfg), Some(vec!["n'".into()]));
-        assert_eq!(split_romaji_word_to_morae("a'", &cfg), Some(vec!["a'".into()]));
+        assert_eq!(
+            split_romaji_word_to_morae("n'", &cfg),
+            Some(vec!["n'".into()])
+        );
+        assert_eq!(
+            split_romaji_word_to_morae("a'", &cfg),
+            Some(vec!["a'".into()])
+        );
     }
 
     #[test]
@@ -1294,10 +1292,7 @@ mod tests {
         let cfg = RomajiConfig::default();
         assert_eq!(split_kana_to_morae("きって", &cfg), vec!["ki", "tte"]);
         assert_eq!(split_kana_to_morae("ちょっと", &cfg), vec!["cho", "tto"]);
-        assert_eq!(
-            split_kana_to_morae("いっちょう", &cfg),
-            vec!["i", "tchou"]
-        );
+        assert_eq!(split_kana_to_morae("いっちょう", &cfg), vec!["i", "tchou"]);
         assert_eq!(split_kana_to_morae("まっち", &cfg), vec!["ma", "tchi"]);
         assert_eq!(split_kana_to_morae("あっ", &cfg), vec!["a'"]);
         assert_eq!(split_kana_to_morae("まってっ", &cfg), vec!["ma", "tte'"]);
@@ -1306,7 +1301,10 @@ mod tests {
     #[test]
     fn hatsuon_apostrophe_attach_and_standalone() {
         let attach = RomajiConfig::default();
-        assert_eq!(split_kana_to_morae("しんぶん", &attach), vec!["shin", "bun"]);
+        assert_eq!(
+            split_kana_to_morae("しんぶん", &attach),
+            vec!["shin", "bun"]
+        );
         assert_eq!(split_kana_to_morae("げんいん", &attach), vec!["gen'", "in"]);
         assert_eq!(split_kana_to_morae("こんや", &attach), vec!["kon'", "ya"]);
 
@@ -1385,10 +1383,7 @@ mod tests {
     #[test]
     fn full_converter_and_song_sample() {
         let cfg = RomajiConfig::default();
-        assert_eq!(
-            convert_line("こんにちは世界", &cfg),
-            "Kon•ni•chi•wa se•kai"
-        );
+        assert_eq!(convert_line("こんにちは世界", &cfg), "Kon•ni•chi•wa se•kai");
 
         let cfg_standalone = RomajiConfig {
             hatsuon: HatsuonMode::Standalone,
@@ -1406,13 +1401,8 @@ mod tests {
         };
         assert_eq!(convert_line("ちょっと待って", &cfg_plus), "Cho+tto ma+tte");
 
-        assert_eq!(
-            split_morae("ちょっと待って", &cfg),
-            vec![vec!["cho", "tto"], vec!["ma", "tte"]]
-        );
-
         let sample = "太陽のもと 旅立とう\n\n寝ぼけ眼で jump up いつものサングラス\n今でも信じてんだ ooh yeah (ooh yeah)\n";
-        let converted = convert_text(sample, &cfg);
+        let converted = convert_text_with_romaji(sample, &cfg);
         let lines: Vec<&str> = converted.split('\n').collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0], "Tai•you no mo•to ta•bi•da•tou");
@@ -1469,17 +1459,55 @@ mod tests {
             }
         }
 
-        // Strict mora expands macron vowels while non-strict preserves them
+        // Strict mora expands macron vowels; non-strict respects long_vowels mode
         let strict = RomajiConfig {
             strict_mora: true,
             ..Default::default()
         };
         assert_eq!(convert_text_with_romaji("tōkyō", &strict), "to•o•kyo•o");
         let default_cfg = RomajiConfig::default();
-        assert_eq!(convert_text_with_romaji("tōkyō", &default_cfg), "tō•kyō");
-        assert_eq!(convert_text_with_romaji("toukyou", &default_cfg), "tou•kyou");
-        assert_eq!(convert_text_with_romaji("konnichiwa", &default_cfg), "kon•ni•chi•wa");
-        assert_eq!(convert_text_with_romaji("tenmaku", &default_cfg), "ten•ma•ku");
+        let double_cfg = RomajiConfig {
+            long_vowels: LongVowelMode::Double,
+            ..Default::default()
+        };
+        let macron_cfg = RomajiConfig {
+            long_vowels: LongVowelMode::Macron,
+            ..Default::default()
+        };
+        let no_merge_cfg = RomajiConfig {
+            merge_diphthongs: false,
+            ..Default::default()
+        };
+        assert_eq!(convert_text_with_romaji("tōkyō", &default_cfg), "tou•kyou");
+        assert_eq!(convert_text_with_romaji("tōkyō", &double_cfg), "too•kyoo");
+        assert_eq!(convert_text_with_romaji("tōkyō", &macron_cfg), "tō•kyō");
+        assert_eq!(
+            convert_text_with_romaji("Moshikashite mō hajimekara", &default_cfg),
+            "Mo•shi•ka•shi•te mou ha•ji•me•ka•ra"
+        );
+        assert_eq!(convert_text_with_romaji("Nē", &default_cfg), "Nee");
+        assert_eq!(convert_text_with_romaji("Nē", &double_cfg), "Nee");
+        assert_eq!(convert_text_with_romaji("Nē", &macron_cfg), "Nē");
+        assert_eq!(convert_text_with_romaji("Nē", &no_merge_cfg), "Ne•e");
+        assert_eq!(convert_text_with_romaji("Ōsaka", &default_cfg), "Ou•sa•ka");
+        assert_eq!(convert_text_with_romaji("Ōsaka", &double_cfg), "Oo•sa•ka");
+        assert_eq!(convert_text_with_romaji("Ōsaka", &macron_cfg), "Ō•sa•ka");
+        assert_eq!(convert_text_with_romaji("MŌ", &default_cfg), "MOU");
+        assert_eq!(convert_text_with_romaji("MŌ", &double_cfg), "MOO");
+        assert_eq!(convert_text_with_romaji("mô", &default_cfg), "mou");
+        assert_eq!(convert_text_with_romaji("Nê", &default_cfg), "Nee");
+        assert_eq!(
+            convert_text_with_romaji("toukyou", &default_cfg),
+            "tou•kyou"
+        );
+        assert_eq!(
+            convert_text_with_romaji("konnichiwa", &default_cfg),
+            "kon•ni•chi•wa"
+        );
+        assert_eq!(
+            convert_text_with_romaji("tenmaku", &default_cfg),
+            "ten•ma•ku"
+        );
         assert_eq!(
             split_romaji_word_to_morae("matchi", &default_cfg),
             Some(split_kana_to_morae("まっち", &default_cfg))
@@ -1535,5 +1563,78 @@ mod tests {
             "[P1] Be•fore ki•mi to some•one a•wake, sa•you•na•ra\n[P2] Cho•tto ma•tte!"
         );
         assert_eq!(convert_text_with_romaji(&once, &cfg), once);
+    }
+
+    #[test]
+    fn romaji_edge_cases_iteration_parens_hatsuon_strict_mora_and_curly_apostrophe() {
+        let cfg = RomajiConfig::default();
+        let macron = RomajiConfig {
+            long_vowels: LongVowelMode::Macron,
+            capitalize_first_word: false,
+            ..Default::default()
+        };
+        let double = RomajiConfig {
+            long_vowels: LongVowelMode::Double,
+            capitalize_first_word: false,
+            ..Default::default()
+        };
+        let strict_double = RomajiConfig {
+            strict_mora: true,
+            long_vowels: LongVowelMode::Double,
+            ..Default::default()
+        };
+        let strict_macron = RomajiConfig {
+            strict_mora: true,
+            long_vowels: LongVowelMode::Macron,
+            ..Default::default()
+        };
+
+        // Iteration mark 々 stays part of Japanese word tokens
+        assert_eq!(convert_line("日々を生きる", &cfg), "Hi•bi o i•ki•ru");
+        assert!(!convert_line("人々 時々", &cfg).contains('々'));
+
+        // Opening parenthesis before punctuation is preserved
+        assert_eq!(convert_line("なんで（？）", &cfg), "Nan•de(?)");
+        assert_eq!(convert_line("君に(...)", &cfg), "Ki•mi ni(...)");
+
+        // Long vowel merge must not cross moraic n'
+        assert_eq!(split_kana_to_morae("げんえい", &macron), vec!["gen'", "ei"]);
+        assert_eq!(split_kana_to_morae("しんい", &macron), vec!["shin'", "i"]);
+        assert_eq!(split_kana_to_morae("げんえい", &double), vec!["gen'", "ei"]);
+
+        // Strict mora disables non-choonpu long-vowel merging
+        assert_eq!(
+            split_kana_to_morae("とうきょう", &strict_double),
+            vec!["to", "u", "kyo", "u"]
+        );
+        assert_eq!(
+            split_kana_to_morae("とうきょう", &strict_macron),
+            vec!["to", "u", "kyo", "u"]
+        );
+
+        // Curly apostrophe (U+2019) from lyrics::clean()
+        assert_eq!(convert_text_with_romaji("gen’in", &cfg), "gen’•in");
+        assert_eq!(
+            convert_text_with_romaji("Someone’s home", &cfg),
+            "Someone’s home"
+        );
+
+        // [All] duet tag recognized just like lyrics::strip_role_tag
+        assert_eq!(
+            convert_text_with_romaji("[All] 太陽のもと", &cfg),
+            "[All] Tai•you no mo•to"
+        );
+    }
+
+    #[test]
+    fn word_lists_are_strictly_sorted_for_binary_search() {
+        assert!(
+            ENGLISH_ONLY_SKIP.windows(2).all(|w| w[0] < w[1]),
+            "ENGLISH_ONLY_SKIP must stay strictly sorted"
+        );
+        assert!(
+            AMBIGUOUS_EN_JP.windows(2).all(|w| w[0] < w[1]),
+            "AMBIGUOUS_EN_JP must stay strictly sorted"
+        );
     }
 }

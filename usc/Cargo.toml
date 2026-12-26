@@ -1,7 +1,8 @@
 [package]
 name = "usc"
-version = "2.0.0-takai.1"
+version = "2.1.0-takai.2"
 edition = "2024"
+rust-version = "1.88"
 
 [dependencies]
 arboard = "3"
@@ -15,21 +16,18 @@ stem-splitter-core = { version = "1.2", default-features = false, features = ["d
 whatlang = "0.16"
 
 [lints.clippy]
-# UM, ACTUALLY
-#pedantic = { level = "deny", priority = -1 }
-# DEVELOPING LINTS
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
 nursery = { level = "deny", priority = -1 }
-# DENY PANICS
-#arithmetic_side_effects = "deny"
-#unreachable = "deny"
 unimplemented = "deny"
-#unchecked_time_subtraction = "deny"
 todo = "deny"
 string_slice = "deny"
 panic_in_result_fn = "deny"
 panic = "deny"
 exit = "deny"
-#as_conversions = "deny"
 
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
@@ -40,3 +38,8 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "t
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

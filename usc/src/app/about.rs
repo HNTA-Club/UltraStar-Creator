@@ -1,7 +1,7 @@
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AboutTopic {
+pub(super) enum AboutTopic {
     App,
     Bass,
     HtDemucs,
@@ -9,7 +9,7 @@ pub enum AboutTopic {
     YtDlp,
 }
 
-pub fn format_bass_version(v: u32) -> String {
+pub(super) fn format_bass_version(v: u32) -> String {
     let major = (v >> 24) & 0xFF;
     let minor = (v >> 16) & 0xFF;
     let patch = (v >> 8) & 0xFF;
@@ -17,7 +17,8 @@ pub fn format_bass_version(v: u32) -> String {
     format!("{major}.{minor}.{patch}.{rev}")
 }
 
-pub fn show_menu(ui: &mut egui::Ui, active: &mut Option<AboutTopic>) {
+pub(super) fn show_menu(ui: &mut egui::Ui, active: &mut Option<AboutTopic>) -> bool {
+    let mut opened = false;
     ui.menu_button("About", |ui| {
         for (topic, label) in [
             (AboutTopic::App, "About UltraStar Creator"),
@@ -31,13 +32,15 @@ pub fn show_menu(ui: &mut egui::Ui, active: &mut Option<AboutTopic>) {
             }
             if ui.button(label).clicked() {
                 *active = Some(topic);
+                opened = true;
                 ui.close();
             }
         }
     });
+    opened
 }
 
-pub fn show_modal(
+pub(super) fn show_modal(
     ctx: &egui::Context,
     active: &mut Option<AboutTopic>,
     bass_versions: Option<(u32, u32)>,
@@ -130,8 +133,13 @@ fn show_bass_about(ui: &mut egui::Ui, bass_versions: Option<(u32, u32)>) {
         }
     }
     ui.add_space(6.0);
-    ui.label("License: Proprietary — free for non-commercial use only (Un4seen Developments Ltd.).");
-    ui.hyperlink_to("Un4seen Developments — BASS", "https://www.un4seen.com/bass.html");
+    ui.label(
+        "License: Proprietary — free for non-commercial use only (Un4seen Developments Ltd.).",
+    );
+    ui.hyperlink_to(
+        "Un4seen Developments — BASS",
+        "https://www.un4seen.com/bass.html",
+    );
 }
 
 fn show_htdemucs_about(ui: &mut egui::Ui) {
@@ -144,7 +152,10 @@ fn show_htdemucs_about(ui: &mut egui::Ui) {
     ui.label("Model weights are fetched on first separation run and cached locally.");
     ui.label("License: MIT (Demucs) / MIT or Apache-2.0 (stem-splitter-core)");
     ui.horizontal_wrapped(|ui| {
-        ui.hyperlink_to("Demucs (Meta Research)", "https://github.com/facebookresearch/demucs");
+        ui.hyperlink_to(
+            "Demucs (Meta Research)",
+            "https://github.com/facebookresearch/demucs",
+        );
         ui.label("•");
         ui.hyperlink_to(
             "stem-splitter-core",
@@ -163,7 +174,7 @@ fn show_ffmpeg_about(ui: &mut egui::Ui, installed: bool) {
     ui.label(if installed {
         "Status: Ready (found on PATH or in ./bin/)"
     } else {
-        "Status: Not installed — downloadable on demand from Prepare Media / Split Stems."
+        "Status: Not installed — downloadable on demand from Prepare Media."
     });
     ui.label("Not bundled in release archives; fetched on demand into ./bin/ if missing.");
     ui.label("License: LGPL v2.1+ / GPL v2+ (depending on build configuration)");
@@ -180,7 +191,7 @@ fn show_ytdlp_about(ui: &mut egui::Ui, installed: bool) {
     ui.label(if installed {
         "Status: Ready (found on PATH or in ./bin/)"
     } else {
-        "Status: Not installed — downloadable on demand from Prepare Media / Split Stems."
+        "Status: Not installed — downloadable on demand from Prepare Media."
     });
     ui.label("Not bundled in release archives; fetched on demand into ./bin/ if missing.");
     ui.label("License: The Unlicense (Public Domain)");

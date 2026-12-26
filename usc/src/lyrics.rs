@@ -135,7 +135,30 @@ pub fn syllabify_with_sep(text: &str, dictionary: &str, sep: char) -> String {
 }
 
 const fn is_word_delim(c: char) -> bool {
-    matches!(c, ' ' | '\n' | ',' | '!' | '.' | '?' | '(' | ')' | ';' | ':' | '-')
+    matches!(
+        c,
+        ' ' | '\r'
+            | '\n'
+            | '\t'
+            | ','
+            | '!'
+            | '.'
+            | '?'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '"'
+            | '“'
+            | '”'
+            | ';'
+            | ':'
+            | '-'
+            | '/'
+            | '…'
+            | '—'
+            | '–'
+    )
 }
 
 fn flush_word(word: &mut String, dict: &HashMap<String, &str>, sep: char, out: &mut String) {
@@ -275,6 +298,16 @@ mod tests {
         assert_eq!(
             syllabify_with_sep("Never Hel+lo", "ne•ver\nhel•lo", '+'),
             "Ne+ver Hel+lo"
+        );
+    }
+
+    #[test]
+    fn syllabify_handles_crlf_quotes_and_duet_tags() {
+        let dict = "ne•ver\nwhen•e•ver\n";
+        assert_eq!(syllabify("never\r\nwhenever", dict), "ne•ver\r\nwhen•e•ver");
+        assert_eq!(
+            syllabify("\"Never\" [P1]whenever", dict),
+            "\"Ne•ver\" [P1]when•e•ver"
         );
     }
 }
