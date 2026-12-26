@@ -1,9 +1,12 @@
 name: Rust Package
 on:
   push:
-    branches: [master]
     tags: ['v*']
   workflow_dispatch:
+
+concurrency:
+  group: rust-package-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   package:

@@ -1,3 +1,4 @@
+#[cfg(any(windows, test))]
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
