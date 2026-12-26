@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -13,11 +14,6 @@ const BASS_POS_BYTE: u32 = 0;
 const BASS_ACTIVE_PLAYING: u32 = 1;
 const BASS_FX_FREESOURCE: u32 = 0x10000;
 const BASS_ATTRIB_TEMPO: u32 = 0x10000;
-
-#[cfg(windows)]
-const BASS_FX_BPM_FLAGS: u32 = 1; // BASS_FX_BPM_BKGRND (Windows only per bass_fx.h)
-#[cfg(not(windows))]
-const BASS_FX_BPM_FLAGS: u32 = 0;
 
 type BassInitFn = unsafe extern "system" fn(i32, u32, u32, *mut c_void, *const c_void) -> i32;
 type BassFreeFn = unsafe extern "system" fn() -> i32;
@@ -48,8 +44,11 @@ pub struct AudioInfo {
 }
 
 pub struct BassLibs {
-    _bass: Library,
+    // Drop order matters: Rust drops fields top-to-bottom, so unload bass_fx
+    // before bass (which bass_fx depends on).
     _bass_fx: Library,
+    _bass: Library,
+    initialized: bool,
     bass_init: BassInitFn,
     bass_free: BassFreeFn,
     bass_get_version: BassGetVersionFn,
@@ -116,39 +115,89 @@ impl BassLibs {
     }
 
     fn load_pair(bass_path: &Path, fx_path: &Path) -> Result<Self, String> {
-        unsafe {
-            let bass = load_bass_library(bass_path)
-                .map_err(|e| format!("failed to load {}: {e}", bass_path.display()))?;
-            let bass_fx = Library::new(fx_path)
-                .map_err(|e| format!("failed to load {}: {e}", fx_path.display()))?;
+        // SAFETY: `bass_path` and `fx_path` point to the BASS and BASS_FX shared
+        // libraries; we load BASS first with RTLD_GLOBAL on Unix so BASS_FX resolves it.
+        let bass = unsafe { load_bass_library(bass_path) }
+            .map_err(|e| format!("failed to load {}: {e}", bass_path.display()))?;
+        // SAFETY: BASS has already been loaded and matches the expected native ABI.
+        let bass_fx = unsafe { Library::new(fx_path) }
+            .map_err(|e| format!("failed to load {}: {e}", fx_path.display()))?;
 
-            Ok(Self {
-                bass_init: *bass.get(b"BASS_Init\0").map_err(sym_err)?,
-                bass_free: *bass.get(b"BASS_Free\0").map_err(sym_err)?,
-                bass_get_version: *bass.get(b"BASS_GetVersion\0").map_err(sym_err)?,
-                bass_error_get_code: *bass.get(b"BASS_ErrorGetCode\0").map_err(sym_err)?,
-                bass_stream_create_file: *bass.get(b"BASS_StreamCreateFile\0").map_err(sym_err)?,
-                bass_stream_free: *bass.get(b"BASS_StreamFree\0").map_err(sym_err)?,
-                bass_channel_play: *bass.get(b"BASS_ChannelPlay\0").map_err(sym_err)?,
-                bass_channel_pause: *bass.get(b"BASS_ChannelPause\0").map_err(sym_err)?,
-                bass_channel_stop: *bass.get(b"BASS_ChannelStop\0").map_err(sym_err)?,
-                bass_channel_is_active: *bass.get(b"BASS_ChannelIsActive\0").map_err(sym_err)?,
-                bass_channel_get_length: *bass.get(b"BASS_ChannelGetLength\0").map_err(sym_err)?,
-                bass_channel_get_position: *bass.get(b"BASS_ChannelGetPosition\0").map_err(sym_err)?,
-                bass_channel_set_position: *bass.get(b"BASS_ChannelSetPosition\0").map_err(sym_err)?,
-                bass_channel_bytes2seconds: *bass.get(b"BASS_ChannelBytes2Seconds\0").map_err(sym_err)?,
-                bass_channel_seconds2bytes: *bass.get(b"BASS_ChannelSeconds2Bytes\0").map_err(sym_err)?,
-                bass_channel_set_attribute: *bass.get(b"BASS_ChannelSetAttribute\0").map_err(sym_err)?,
-                bass_fx_get_version: *bass_fx.get(b"BASS_FX_GetVersion\0").map_err(sym_err)?,
-                bass_fx_tempo_create: *bass_fx.get(b"BASS_FX_TempoCreate\0").map_err(sym_err)?,
-                bass_fx_bpm_decode_get: *bass_fx.get(b"BASS_FX_BPM_DecodeGet\0").map_err(sym_err)?,
-                _bass: bass,
-                _bass_fx: bass_fx,
-            })
-        }
+        // SAFETY: Every symbol name and function pointer type matches bass.h / bass_fx.h
+        // using `extern "system"` (WINAPI). The libraries are moved into `Self` and kept
+        // alive for the lifetime of all function pointers; Drop unloads bass_fx before bass.
+        let (
+            bass_init,
+            bass_free,
+            bass_get_version,
+            bass_error_get_code,
+            bass_stream_create_file,
+            bass_stream_free,
+            bass_channel_play,
+            bass_channel_pause,
+            bass_channel_stop,
+            bass_channel_is_active,
+            bass_channel_get_length,
+            bass_channel_get_position,
+            bass_channel_set_position,
+            bass_channel_bytes2seconds,
+            bass_channel_seconds2bytes,
+            bass_channel_set_attribute,
+            bass_fx_get_version,
+            bass_fx_tempo_create,
+            bass_fx_bpm_decode_get,
+        ) = unsafe {
+            (
+                *bass.get(b"BASS_Init\0").map_err(sym_err)?,
+                *bass.get(b"BASS_Free\0").map_err(sym_err)?,
+                *bass.get(b"BASS_GetVersion\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ErrorGetCode\0").map_err(sym_err)?,
+                *bass.get(b"BASS_StreamCreateFile\0").map_err(sym_err)?,
+                *bass.get(b"BASS_StreamFree\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelPlay\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelPause\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelStop\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelIsActive\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelGetLength\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelGetPosition\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelSetPosition\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelBytes2Seconds\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelSeconds2Bytes\0").map_err(sym_err)?,
+                *bass.get(b"BASS_ChannelSetAttribute\0").map_err(sym_err)?,
+                *bass_fx.get(b"BASS_FX_GetVersion\0").map_err(sym_err)?,
+                *bass_fx.get(b"BASS_FX_TempoCreate\0").map_err(sym_err)?,
+                *bass_fx.get(b"BASS_FX_BPM_DecodeGet\0").map_err(sym_err)?,
+            )
+        };
+
+        Ok(Self {
+            _bass_fx: bass_fx,
+            _bass: bass,
+            initialized: false,
+            bass_init,
+            bass_free,
+            bass_get_version,
+            bass_error_get_code,
+            bass_stream_create_file,
+            bass_stream_free,
+            bass_channel_play,
+            bass_channel_pause,
+            bass_channel_stop,
+            bass_channel_is_active,
+            bass_channel_get_length,
+            bass_channel_get_position,
+            bass_channel_set_position,
+            bass_channel_bytes2seconds,
+            bass_channel_seconds2bytes,
+            bass_channel_set_attribute,
+            bass_fx_get_version,
+            bass_fx_tempo_create,
+            bass_fx_bpm_decode_get,
+        })
     }
 
     pub fn versions(&self) -> (u32, u32) {
+        // SAFETY: Both version query functions take no arguments and are thread-safe.
         unsafe { ((self.bass_get_version)(), (self.bass_fx_get_version)()) }
     }
 
@@ -157,16 +206,23 @@ impl BassLibs {
         if handle == 0 {
             return None;
         }
-        let len_bytes = unsafe { (self.bass_channel_get_length)(handle, BASS_POS_BYTE) };
-        let duration_s =
-            unsafe { (self.bass_channel_bytes2seconds)(handle, len_bytes) }.max(0.0);
+        let duration_s = self.stream_length_s(handle);
+        if duration_s <= 0.0 {
+            // SAFETY: `handle` is a valid decode stream created above and not yet freed.
+            unsafe {
+                (self.bass_stream_free)(handle);
+            }
+            return None;
+        }
 
         // Use flags = 0 so BPM detection is safe on background worker threads
         // without Win32 message-loop pumping.
+        // SAFETY: `handle` is a valid decode stream and both callback/user pointers are null.
         let mut raw_bpm = unsafe {
             (self.bass_fx_bpm_decode_get)(handle, 0.0, duration_s, 0, 0, null_mut(), null_mut())
         };
         if raw_bpm <= 0.0 && duration_s > 30.0 {
+            // SAFETY: `handle` is still valid and `[30.0, min(60.0, duration_s)]` is within bounds.
             raw_bpm = unsafe {
                 (self.bass_fx_bpm_decode_get)(
                     handle,
@@ -179,6 +235,7 @@ impl BassLibs {
                 )
             };
         }
+        // SAFETY: `handle` is owned by this function and freed exactly once.
         unsafe {
             (self.bass_stream_free)(handle);
         }
@@ -187,6 +244,30 @@ impl BassLibs {
             Some(normalize_bpm(raw_bpm))
         } else {
             None
+        }
+    }
+
+    fn stream_length_s(&self, handle: u32) -> f64 {
+        // SAFETY: Caller passes a valid open BASS channel handle.
+        let len_bytes = unsafe { (self.bass_channel_get_length)(handle, BASS_POS_BYTE) };
+        if len_bytes == u64::MAX {
+            return 0.0;
+        }
+        // SAFETY: `handle` is valid and `len_bytes` is not the `(QWORD)-1` error sentinel.
+        let secs = unsafe { (self.bass_channel_bytes2seconds)(handle, len_bytes) };
+        if secs.is_finite() { secs.max(0.0) } else { 0.0 }
+    }
+}
+
+impl Drop for BassLibs {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: `initialized` is set only after `BASS_Init` succeeds, and `Drop` runs
+            // only after every `Arc<BassLibs>` clone (including background workers) has dropped
+            // and before `_bass_fx` / `_bass` fields are unloaded.
+            unsafe {
+                (self.bass_free)();
+            }
         }
     }
 }
@@ -201,12 +282,15 @@ impl AudioEngine {
         Self::from_libs(BassLibs::load()?)
     }
 
-    pub fn from_libs(libs: BassLibs) -> Result<Self, String> {
+    pub fn from_libs(mut libs: BassLibs) -> Result<Self, String> {
+        // SAFETY: Initializing default output device (-1) at 44100 Hz with no window/GUID.
         let ok = unsafe { (libs.bass_init)(-1, 44100, 0, null_mut(), null()) };
         if ok == 0 {
+            // SAFETY: Queries the calling thread's last BASS error code after failed init.
             let code = unsafe { (libs.bass_error_get_code)() };
             return Err(format!("BASS_Init failed (error {code})"));
         }
+        libs.initialized = true;
         Ok(Self {
             libs: Arc::new(libs),
             stream: 0,
@@ -219,9 +303,8 @@ impl AudioEngine {
 
     pub fn duration_s(&self, path: &Path) -> Result<f64, String> {
         let handle = self.open_decode_stream(path)?;
-        let len_bytes = unsafe { (self.libs.bass_channel_get_length)(handle, BASS_POS_BYTE) };
-        let duration_s =
-            unsafe { (self.libs.bass_channel_bytes2seconds)(handle, len_bytes) }.max(0.0);
+        let duration_s = self.libs.stream_length_s(handle);
+        // SAFETY: `handle` is a valid decode stream created above and freed once.
         unsafe {
             (self.libs.bass_stream_free)(handle);
         }
@@ -230,33 +313,40 @@ impl AudioEngine {
 
     pub fn analyze(&self, path: &Path) -> Result<AudioInfo, String> {
         let handle = self.open_decode_stream(path)?;
-        let len_bytes = unsafe { (self.libs.bass_channel_get_length)(handle, BASS_POS_BYTE) };
-        let duration_s = unsafe { (self.libs.bass_channel_bytes2seconds)(handle, len_bytes) }.max(0.0);
+        let duration_s = self.libs.stream_length_s(handle);
 
-        let mut raw_bpm = unsafe {
-            (self.libs.bass_fx_bpm_decode_get)(
-                handle,
-                0.0,
-                duration_s,
-                0,
-                BASS_FX_BPM_FLAGS,
-                null_mut(),
-                null_mut(),
-            )
+        // Pass flags = 0 to avoid BASS_FX_BPM_BKGRND pumping Win32 messages re-entrantly.
+        // SAFETY: `handle` is a valid decode stream and both callback/user pointers are null.
+        let mut raw_bpm = if duration_s > 0.0 {
+            unsafe {
+                (self.libs.bass_fx_bpm_decode_get)(
+                    handle,
+                    0.0,
+                    duration_s,
+                    0,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                )
+            }
+        } else {
+            0.0
         };
         if raw_bpm <= 0.0 && duration_s > 30.0 {
+            // SAFETY: `handle` is still valid and `[30.0, min(60.0, duration_s)]` is within bounds.
             raw_bpm = unsafe {
                 (self.libs.bass_fx_bpm_decode_get)(
                     handle,
                     30.0,
                     60.0_f64.min(duration_s),
                     0,
-                    BASS_FX_BPM_FLAGS,
+                    0,
                     null_mut(),
                     null_mut(),
                 )
             };
         }
+        // SAFETY: `handle` is owned by this function and freed exactly once.
         unsafe {
             (self.libs.bass_stream_free)(handle);
         }
@@ -270,17 +360,20 @@ impl AudioEngine {
     pub fn open(&mut self, path: &Path) -> Result<f64, String> {
         self.stop();
         let raw = self.open_decode_stream(path)?;
+        // SAFETY: `raw` is a valid decode stream; BASS_FX_FREESOURCE transfers its ownership
+        // to the returned tempo stream on success.
         let tempo = unsafe { (self.libs.bass_fx_tempo_create)(raw, BASS_FX_FREESOURCE) };
         if tempo == 0 {
+            // SAFETY: Queries last BASS error and frees `raw` since tempo creation failed.
             let code = unsafe { (self.libs.bass_error_get_code)() };
+            // SAFETY: `raw` was not adopted by a tempo stream, so we still own it.
             unsafe {
                 (self.libs.bass_stream_free)(raw);
             }
             return Err(format!("BASS_FX_TempoCreate failed (error {code})"));
         }
         self.stream = tempo;
-        let len_bytes = unsafe { (self.libs.bass_channel_get_length)(tempo, BASS_POS_BYTE) };
-        Ok(unsafe { (self.libs.bass_channel_bytes2seconds)(tempo, len_bytes) }.max(0.0))
+        Ok(self.libs.stream_length_s(tempo))
     }
 
     pub fn play(&self) -> Result<(), String> {
@@ -295,8 +388,10 @@ impl AudioEngine {
         if self.stream == 0 {
             return Err("no audio stream open".into());
         }
+        // SAFETY: `self.stream` is non-zero and therefore a live tempo stream handle.
         let ok = unsafe { (self.libs.bass_channel_play)(self.stream, restart) };
         if ok == 0 {
+            // SAFETY: Queries the calling thread's last BASS error code after failed play.
             let code = unsafe { (self.libs.bass_error_get_code)() };
             return Err(format!("BASS_ChannelPlay failed (error {code})"));
         }
@@ -305,6 +400,7 @@ impl AudioEngine {
 
     pub fn pause(&self) {
         if self.stream != 0 {
+            // SAFETY: `self.stream` is a live tempo stream handle.
             unsafe {
                 (self.libs.bass_channel_pause)(self.stream);
             }
@@ -313,6 +409,7 @@ impl AudioEngine {
 
     pub fn stop(&mut self) {
         if self.stream != 0 {
+            // SAFETY: `self.stream` is a live tempo stream handle; cleared immediately after free.
             unsafe {
                 (self.libs.bass_channel_stop)(self.stream);
                 (self.libs.bass_stream_free)(self.stream);
@@ -326,8 +423,12 @@ impl AudioEngine {
             return Err("no audio stream open".into());
         }
         let clamped = percent_offset.clamp(-50.0, 50.0);
-        let ok = unsafe { (self.libs.bass_channel_set_attribute)(self.stream, BASS_ATTRIB_TEMPO, clamped) };
+        // SAFETY: `self.stream` is a live tempo stream supporting BASS_ATTRIB_TEMPO.
+        let ok = unsafe {
+            (self.libs.bass_channel_set_attribute)(self.stream, BASS_ATTRIB_TEMPO, clamped)
+        };
         if ok == 0 {
+            // SAFETY: Queries the calling thread's last BASS error code.
             let code = unsafe { (self.libs.bass_error_get_code)() };
             return Err(format!("BASS_ChannelSetAttribute(TEMPO) failed (error {code})"));
         }
@@ -338,9 +439,17 @@ impl AudioEngine {
         if self.stream == 0 {
             return 0.0;
         }
-        unsafe {
-            let bytes = (self.libs.bass_channel_get_position)(self.stream, BASS_POS_BYTE);
-            ((self.libs.bass_channel_bytes2seconds)(self.stream, bytes) * 1000.0).max(0.0)
+        // SAFETY: `self.stream` is a live tempo stream handle.
+        let bytes = unsafe { (self.libs.bass_channel_get_position)(self.stream, BASS_POS_BYTE) };
+        if bytes == u64::MAX {
+            return 0.0;
+        }
+        // SAFETY: `self.stream` is valid and `bytes` is not the `(QWORD)-1` error sentinel.
+        let secs = unsafe { (self.libs.bass_channel_bytes2seconds)(self.stream, bytes) };
+        if secs.is_finite() {
+            (secs * 1000.0).max(0.0)
+        } else {
+            0.0
         }
     }
 
@@ -348,9 +457,18 @@ impl AudioEngine {
         if self.stream == 0 {
             return;
         }
-        let seconds = (ms / 1000.0).max(0.0);
+        let seconds = if ms.is_finite() {
+            (ms / 1000.0).max(0.0)
+        } else {
+            0.0
+        };
+        // SAFETY: `self.stream` is a live tempo stream handle.
+        let bytes = unsafe { (self.libs.bass_channel_seconds2bytes)(self.stream, seconds) };
+        if bytes == u64::MAX {
+            return;
+        }
+        // SAFETY: `self.stream` is valid and `bytes` is not the `(QWORD)-1` error sentinel.
         unsafe {
-            let bytes = (self.libs.bass_channel_seconds2bytes)(self.stream, seconds);
             (self.libs.bass_channel_set_position)(self.stream, bytes, BASS_POS_BYTE);
         }
     }
@@ -359,6 +477,7 @@ impl AudioEngine {
         if self.stream == 0 {
             return false;
         }
+        // SAFETY: `self.stream` is a live tempo stream handle.
         unsafe { (self.libs.bass_channel_is_active)(self.stream) == BASS_ACTIVE_PLAYING }
     }
 
@@ -369,6 +488,7 @@ impl AudioEngine {
     fn open_decode_stream(&self, path: &Path) -> Result<u32, String> {
         let handle = open_stream_platform(self.libs.bass_stream_create_file, path)?;
         if handle == 0 {
+            // SAFETY: Queries the calling thread's last BASS error code after failed open.
             let code = unsafe { (self.libs.bass_error_get_code)() };
             return Err(format!(
                 "BASS_StreamCreateFile failed for {} (error {code})",
@@ -382,9 +502,8 @@ impl AudioEngine {
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop();
-        unsafe {
-            (self.libs.bass_free)();
-        }
+        // `BASS_Free()` is called in `Drop for BassLibs` once every `Arc<BassLibs>`
+        // clone (including background `detect_bpm` workers) has exited.
     }
 }
 
@@ -426,27 +545,57 @@ fn lib_filename(base: &str) -> String {
     }
 }
 
+/// # Safety
+/// The caller must ensure `path` refers to a valid native `bass` shared library
+/// matching the expected ABI and that no conflicting symbols are loaded.
 #[cfg(unix)]
 unsafe fn load_bass_library(path: &Path) -> Result<Library, libloading::Error> {
     use libloading::os::unix::{Library as UnixLibrary, RTLD_GLOBAL, RTLD_NOW};
+    // SAFETY: Caller guarantees `path` is a valid BASS library.
     let unix_lib = unsafe { UnixLibrary::open(Some(path), RTLD_NOW | RTLD_GLOBAL)? };
     Ok(unix_lib.into())
 }
 
+/// # Safety
+/// The caller must ensure `path` refers to a valid native `bass` shared library
+/// matching the expected ABI.
 #[cfg(not(unix))]
 unsafe fn load_bass_library(path: &Path) -> Result<Library, libloading::Error> {
+    // SAFETY: Caller guarantees `path` is a valid BASS library.
     unsafe { Library::new(path) }
+}
+
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_prefix(s: &str) -> Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+#[cfg(windows)]
+fn encode_windows_bass_path(path: &Path) -> Result<Vec<u16>, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let s = path.to_string_lossy();
+    let stripped = strip_windows_verbatim_prefix(&s);
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(stripped.as_ref())
+        .encode_wide()
+        .collect();
+    if wide.contains(&0) {
+        return Err(format!("audio path contains interior NUL: {}", path.display()));
+    }
+    wide.push(0);
+    Ok(wide)
 }
 
 #[cfg(windows)]
 fn open_stream_platform(create_file: BassStreamCreateFileFn, path: &Path) -> Result<u32, String> {
-    use std::os::windows::ffi::OsStrExt;
-    let s = path.to_string_lossy();
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let wide: Vec<u16> = std::ffi::OsStr::new(stripped)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = encode_windows_bass_path(path)?;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string matching `BASS_UNICODE`,
+    // and remains alive for the duration of `BASS_StreamCreateFile`.
     Ok(unsafe {
         create_file(
             0,
@@ -463,6 +612,7 @@ fn open_stream_platform(create_file: BassStreamCreateFileFn, path: &Path) -> Res
     use std::ffi::CString;
     let c = CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| format!("audio path contains interior NUL: {}", path.display()))?;
+    // SAFETY: `c` is a NUL-terminated C string alive for the duration of the call.
     Ok(unsafe {
         create_file(
             0,
@@ -504,6 +654,28 @@ mod tests {
     #[test]
     fn load_missing_libraries_returns_err() {
         assert!(BassLibs::load_from_dir(Path::new("nonexistent_dir_xyz")).is_err());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_unc_and_drive() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\song.mp3"),
+            r"\\server\share\song.mp3"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\dir\song.mp3"),
+            r"C:\dir\song.mp3"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\dir\song.mp3"),
+            r"C:\dir\song.mp3"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encode_windows_bass_path_rejects_interior_nul() {
+        assert!(encode_windows_bass_path(Path::new("bad\0path.mp3")).is_err());
     }
 
     #[test]

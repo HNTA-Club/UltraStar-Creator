@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--check-bass") {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let flag = args.get(1).and_then(|s| s.to_str());
+    if flag == Some("--check-bass") {
         match usc::audio::BassLibs::load() {
             Ok(libs) => {
                 let (bass, fx) = libs.versions();
@@ -17,7 +18,7 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
-    if args.get(1).map(String::as_str) == Some("--split-stems") {
+    if flag == Some("--split-stems") {
         let (Some(pcm_wav), Some(stems_dir)) = (args.get(2), args.get(3)) else {
             eprintln!("Usage: usc --split-stems <pcm_wav> <stems_dir>");
             std::process::exit(2);
@@ -34,7 +35,6 @@ fn main() -> eframe::Result<()> {
 
     let initial_audio = args.get(1).map(PathBuf::from).filter(|p| p.is_file());
     let options = eframe::NativeOptions {
-        vsync: false,
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]),
         ..Default::default()
     };
