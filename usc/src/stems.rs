@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -198,6 +198,7 @@ fn run_command_cancellable(
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
                 let _ = stderr_handle.join();
                 return Err(format!("{step_label}: error waiting on process: {e}"));
             }
@@ -213,10 +214,33 @@ pub fn binary_filename(name: &str) -> String {
     }
 }
 
+fn is_app_bundle_macos_dir(dir: &Path) -> bool {
+    dir.ends_with(Path::new("Contents/MacOS"))
+}
+
+fn is_macos_app_bundle_dir(dir: &Path) -> bool {
+    cfg!(target_os = "macos") && is_app_bundle_macos_dir(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_support_dir() -> Option<PathBuf> {
+    env::var_os("HOME").map(|p| {
+        PathBuf::from(p)
+            .join("Library")
+            .join("Application Support")
+            .join("UltraStar Creator")
+    })
+}
+
 pub fn default_songs_dir() -> PathBuf {
     if let Ok(exe) = env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
+        if is_macos_app_bundle_dir(exe_dir)
+            && let Some(home) = env::var_os("HOME")
+        {
+            return PathBuf::from(home).join("Music").join("UltraStar Creator");
+        }
         return exe_dir.join("output");
     }
     env::current_dir()
@@ -228,6 +252,12 @@ pub fn local_bin_dir() -> PathBuf {
     if let Ok(exe) = env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
+        #[cfg(target_os = "macos")]
+        if is_macos_app_bundle_dir(exe_dir)
+            && let Some(support) = macos_app_support_dir()
+        {
+            return support.join("bin");
+        }
         return exe_dir.join("bin");
     }
     env::current_dir()
@@ -237,6 +267,11 @@ pub fn local_bin_dir() -> PathBuf {
 
 pub fn find_binary(name: &str) -> Option<PathBuf> {
     let bin_name = binary_filename(name);
+
+    let local_bin = local_bin_dir().join(&bin_name);
+    if local_bin.is_file() {
+        return Some(local_bin);
+    }
 
     if let Ok(exe) = env::current_exe()
         && let Some(exe_dir) = exe.parent()
@@ -264,6 +299,14 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let candidate = Path::new(dir).join(&bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
 
@@ -308,10 +351,6 @@ pub fn normalize_url_input(input: &str) -> String {
     } else {
         format!("https://{trimmed}")
     }
-}
-
-pub fn is_url(input: &str) -> bool {
-    normalize_url(input).is_some()
 }
 
 pub fn is_video_extension(path: &Path) -> Option<bool> {
@@ -939,15 +978,15 @@ fn split_file_cancellable(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn copy_found_binary_recursive(dir: &Path, file_name: &str, dest: &Path) -> bool {
+fn copy_found_binary_recursive(dir: &Path, file_name: &str, dest: &Path) -> Result<bool, String> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return false;
+        return Ok(false);
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if copy_found_binary_recursive(&path, file_name, dest) {
-                return true;
+            if copy_found_binary_recursive(&path, file_name, dest)? {
+                return Ok(true);
             }
         } else if path
             .file_name()
@@ -958,12 +997,64 @@ fn copy_found_binary_recursive(dir: &Path, file_name: &str, dest: &Path) -> bool
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o755));
+                fs::set_permissions(dest, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("Failed to mark {} executable: {e}", dest.display()))?;
             }
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
+}
+
+fn download_to_file(
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    label: &str,
+) -> Result<(), String> {
+    check_cancelled(cancel)?;
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(None)
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client for {label}: {e}"))?;
+
+    let mut resp = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("Failed to download {label}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{label} download returned HTTP {}", resp.status()));
+    }
+
+    let file = fs::File::create(dest)
+        .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
+    let mut writer = BufWriter::new(file);
+    let mut buf = [0u8; 64 * 1024];
+
+    let copy_res = (|| -> Result<(), String> {
+        loop {
+            check_cancelled(cancel)?;
+            let n = resp
+                .read(&mut buf)
+                .map_err(|e| format!("Failed to read {label} download stream: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush {}: {e}", dest.display()))?;
+        Ok(())
+    })();
+
+    if copy_res.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    copy_res
 }
 
 #[cfg(target_os = "macos")]
@@ -988,6 +1079,8 @@ pub fn download_and_extract_ffmpeg(
 
     let url = if cfg!(target_os = "windows") {
         "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+    } else if cfg!(target_arch = "aarch64") {
+        "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz"
     } else {
         "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
     };
@@ -995,60 +1088,50 @@ pub fn download_and_extract_ffmpeg(
     send_log(tx, format!("Downloading official FFmpeg static build from {url}…"));
     send_progress(tx, 0.15, "Downloading FFmpeg archive…");
 
-    let resp = reqwest::blocking::get(url)
-        .map_err(|e| format!("Failed to download FFmpeg: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("FFmpeg download returned HTTP {}", resp.status()));
-    }
-    let bytes = resp
-        .bytes()
-        .map_err(|e| format!("Failed to read FFmpeg archive bytes: {e}"))?;
-    check_cancelled(cancel)?;
-
     let temp_extract = env::temp_dir().join(format!("usc_ffmpeg_setup_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_extract);
     fs::create_dir_all(&temp_extract)
         .map_err(|e| format!("Failed to create temp extract dir: {e}"))?;
 
-    let archive_name = if cfg!(target_os = "windows") {
-        "ffmpeg.zip"
-    } else {
-        "ffmpeg.tar.xz"
-    };
-    let archive_path = temp_extract.join(archive_name);
-    fs::write(&archive_path, &bytes)
-        .map_err(|e| format!("Failed to write temporary FFmpeg archive: {e}"))?;
+    let res = (|| -> Result<(), String> {
+        let archive_name = if cfg!(target_os = "windows") {
+            "ffmpeg.zip"
+        } else {
+            "ffmpeg.tar.xz"
+        };
+        let archive_path = temp_extract.join(archive_name);
+        download_to_file(url, &archive_path, cancel, "FFmpeg")?;
 
-    send_log(tx, "Extracting ffmpeg and ffprobe binaries…");
-    send_progress(tx, 0.50, "Extracting FFmpeg & FFprobe…");
+        send_log(tx, "Extracting ffmpeg and ffprobe binaries…");
+        send_progress(tx, 0.50, "Extracting FFmpeg & FFprobe…");
 
-    let mut cmd = Command::new("tar");
-    cmd.arg("-xf")
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&temp_extract);
-    if let Err(e) = run_command_cancellable(&mut cmd, cancel, "FFmpeg archive extraction") {
-        let _ = fs::remove_dir_all(&temp_extract);
-        return Err(e);
-    }
+        let mut cmd = Command::new("tar");
+        cmd.arg("-xf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&temp_extract);
+        run_command_cancellable(&mut cmd, cancel, "FFmpeg archive extraction")?;
 
-    let ffmpeg_name = binary_filename("ffmpeg");
-    let ffprobe_name = binary_filename("ffprobe");
-    let ok_ff = copy_found_binary_recursive(
-        &temp_extract,
-        &ffmpeg_name,
-        &target_bin_dir.join(&ffmpeg_name),
-    );
-    let ok_fp = copy_found_binary_recursive(
-        &temp_extract,
-        &ffprobe_name,
-        &target_bin_dir.join(&ffprobe_name),
-    );
+        let ffmpeg_name = binary_filename("ffmpeg");
+        let ffprobe_name = binary_filename("ffprobe");
+        let ok_ff = copy_found_binary_recursive(
+            &temp_extract,
+            &ffmpeg_name,
+            &target_bin_dir.join(&ffmpeg_name),
+        )?;
+        let ok_fp = copy_found_binary_recursive(
+            &temp_extract,
+            &ffprobe_name,
+            &target_bin_dir.join(&ffprobe_name),
+        )?;
+
+        if !ok_ff || !ok_fp {
+            return Err("Extracted archive did not contain ffmpeg and ffprobe.".to_owned());
+        }
+        Ok(())
+    })();
     let _ = fs::remove_dir_all(&temp_extract);
-
-    if !ok_ff || !ok_fp {
-        return Err("Extracted archive did not contain ffmpeg and ffprobe.".to_owned());
-    }
+    res?;
 
     send_log(
         tx,
@@ -1081,22 +1164,13 @@ pub fn download_ytdlp(
     send_log(tx, format!("Downloading standalone yt-dlp from {url}…"));
     send_progress(tx, 0.75, "Downloading yt-dlp…");
 
-    let resp = reqwest::blocking::get(url)
-        .map_err(|e| format!("Failed to download yt-dlp: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("yt-dlp download returned HTTP {}", resp.status()));
-    }
-    let bytes = resp
-        .bytes()
-        .map_err(|e| format!("Failed to read yt-dlp binary bytes: {e}"))?;
-    check_cancelled(cancel)?;
-    fs::write(&dest, &bytes)
-        .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+    download_to_file(url, &dest, cancel, "yt-dlp")?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Failed to mark {} executable: {e}", dest.display()))?;
     }
 
     send_log(tx, format!("yt-dlp installed to {}", dest.display()));
@@ -1358,28 +1432,34 @@ pub fn process_media(
             let cancel_vid = cancel.clone();
 
             let vid_handle = s.spawn(move || -> Result<(), String> {
-                let Some(out_mp4) = staged_mp4 else {
-                    send_log(&tx_vid, "[Video] Audio-only input; skipping muted video.");
-                    return Ok(());
-                };
-                send_log(
-                    &tx_vid,
-                    format!(
-                        "[Video] Encoding muted background video: {} ({})",
-                        out_mp4.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                        preset.label()
-                    ),
-                );
-                let args = build_ffmpeg_muted_video_args(media_file, &out_mp4, preset);
-                run_ffmpeg(&ffmpeg_vid, &args, &cancel_vid, "Muted video encoding")?;
-                send_log(
-                    &tx_vid,
-                    format!(
-                        "[Video] Muted video ready: {}",
-                        out_mp4.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                    ),
-                );
-                Ok(())
+                let res = (|| -> Result<(), String> {
+                    let Some(out_mp4) = staged_mp4 else {
+                        send_log(&tx_vid, "[Video] Audio-only input; skipping muted video.");
+                        return Ok(());
+                    };
+                    send_log(
+                        &tx_vid,
+                        format!(
+                            "[Video] Encoding muted background video: {} ({})",
+                            out_mp4.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                            preset.label()
+                        ),
+                    );
+                    let args = build_ffmpeg_muted_video_args(media_file, &out_mp4, preset);
+                    run_ffmpeg(&ffmpeg_vid, &args, &cancel_vid, "Muted video encoding")?;
+                    send_log(
+                        &tx_vid,
+                        format!(
+                            "[Video] Muted video ready: {}",
+                            out_mp4.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                        ),
+                    );
+                    Ok(())
+                })();
+                if res.is_err() {
+                    cancel_vid.store(true, Ordering::Relaxed);
+                }
+                res
             });
 
             let tx_aud = tx.clone();
@@ -1391,105 +1471,115 @@ pub fn process_media(
             let cancel_aud = cancel.clone();
 
             let aud_handle = s.spawn(move || -> Result<Option<f64>, String> {
-                send_log(
-                    &tx_aud,
-                    format!(
-                        "[Audio] Encoding master MP3 (-q:a 0): {}",
-                        staged_aud.mp3.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                    ),
-                );
-                send_progress(&tx_aud, 0.05, "Encoding master MP3…");
-                let mp3_args = build_ffmpeg_mp3_args(media_file, &staged_aud.mp3);
-                run_ffmpeg(&ffmpeg_aud, &mp3_args, &cancel_aud, "Master MP3 encoding")?;
+                let res = (|| -> Result<Option<f64>, String> {
+                    send_log(
+                        &tx_aud,
+                        format!(
+                            "[Audio] Encoding master MP3 (-q:a 0): {}",
+                            staged_aud.mp3.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                        ),
+                    );
+                    send_progress(&tx_aud, 0.05, "Encoding master MP3…");
+                    let mp3_args = build_ffmpeg_mp3_args(media_file, &staged_aud.mp3);
+                    run_ffmpeg(&ffmpeg_aud, &mp3_args, &cancel_aud, "Master MP3 encoding")?;
 
-                if !split_stems {
-                    send_log(&tx_aud, "[Audio] Stem separation skipped (Advanced Settings).");
-                    send_progress(&tx_aud, 0.90, "Master MP3 ready (stem separation skipped)…");
-                    return Ok(None);
-                }
-
-                let pcm_wav = temp_aud.join(format!("{base_name}_pcm44k.wav"));
-                send_log(&tx_aud, "[Audio] Extracting 44.1 kHz stereo PCM for HTDemucs…");
-                send_progress(&tx_aud, 0.10, "Extracting 44.1 kHz stereo PCM…");
-                let wav_args = build_ffmpeg_pcm_wav_args(media_file, &pcm_wav);
-                run_ffmpeg(&ffmpeg_aud, &wav_args, &cancel_aud, "PCM WAV extraction")?;
-
-                let stems_dir = temp_aud.join("stems");
-                fs::create_dir_all(&stems_dir)
-                    .map_err(|e| format!("Failed to create stems dir: {e}"))?;
-
-                send_log(
-                    &tx_aud,
-                    format!(
-                        "[Audio] Running HTDemucs separation in worker subprocess (device: {})…",
-                        device.label()
-                    ),
-                );
-                let split_res =
-                    split_file_subprocess(&pcm_wav, &stems_dir, device, &cancel_aud, &tx_aud)?;
-
-                let vocals_wav = Path::new(&split_res.vocals_path);
-                let drums_wav = Path::new(&split_res.drums_path);
-                let bass_wav = Path::new(&split_res.bass_path);
-                let other_wav = Path::new(&split_res.other_path);
-
-                let drums_bpm = bpm_detector.as_ref().and_then(|detector| {
-                    let found = detector(drums_wav);
-                    if let Some(bpm) = found {
-                        send_log(
-                            &tx_aud,
-                            format!("[Audio] Detected BPM from drums stem: {bpm}"),
-                        );
-                    } else {
-                        send_log(
-                            &tx_aud,
-                            "[Audio] Drums stem BPM inconclusive; falling back to full mix.",
-                        );
+                    if !split_stems {
+                        send_log(&tx_aud, "[Audio] Stem separation skipped (Advanced Settings).");
+                        send_progress(&tx_aud, 0.90, "Master MP3 ready (stem separation skipped)…");
+                        return Ok(None);
                     }
-                    found
-                });
 
-                send_progress(&tx_aud, 0.90, "Encoding Vocals & Instrumental MP3s…");
-                send_log(
-                    &tx_aud,
-                    "[Audio] Encoding [Vocals] and peak-limited [Instrumental] MP3s…",
-                );
+                    let pcm_wav = temp_aud.join(format!("{base_name}_pcm44k.wav"));
+                    send_log(&tx_aud, "[Audio] Extracting 44.1 kHz stereo PCM for HTDemucs…");
+                    send_progress(&tx_aud, 0.10, "Extracting 44.1 kHz stereo PCM…");
+                    let wav_args = build_ffmpeg_pcm_wav_args(media_file, &pcm_wav);
+                    run_ffmpeg(&ffmpeg_aud, &wav_args, &cancel_aud, "PCM WAV extraction")?;
 
-                let vocals_out = staged_aud
-                    .vocals
-                    .as_ref()
-                    .ok_or_else(|| "Internal error: missing vocals output path".to_owned())?;
-                let inst_out = staged_aud
-                    .instrumental
-                    .as_ref()
-                    .ok_or_else(|| "Internal error: missing instrumental output path".to_owned())?;
+                    let stems_dir = temp_aud.join("stems");
+                    fs::create_dir_all(&stems_dir)
+                        .map_err(|e| format!("Failed to create stems dir: {e}"))?;
 
-                let voc_args = build_ffmpeg_mp3_args(vocals_wav, vocals_out);
-                run_ffmpeg(&ffmpeg_aud, &voc_args, &cancel_aud, "Vocals MP3 encoding")?;
+                    send_log(
+                        &tx_aud,
+                        format!(
+                            "[Audio] Running HTDemucs separation in worker subprocess (device: {})…",
+                            device.label()
+                        ),
+                    );
+                    let split_res =
+                        split_file_subprocess(&pcm_wav, &stems_dir, device, &cancel_aud, &tx_aud)?;
 
-                let inst_args =
-                    build_ffmpeg_inst_mix_args(&[drums_wav, bass_wav, other_wav], inst_out);
-                run_ffmpeg(
-                    &ffmpeg_aud,
-                    &inst_args,
-                    &cancel_aud,
-                    "Instrumental mix & MP3 encoding",
-                )?;
+                    let vocals_wav = Path::new(&split_res.vocals_path);
+                    let drums_wav = Path::new(&split_res.drums_path);
+                    let bass_wav = Path::new(&split_res.bass_path);
+                    let other_wav = Path::new(&split_res.other_path);
 
-                send_log(
-                    &tx_aud,
-                    format!(
-                        "[Audio] Stems ready: {}, {}",
-                        vocals_out.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                        inst_out.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                    ),
-                );
-                Ok(drums_bpm)
+                    let drums_bpm = bpm_detector.as_ref().and_then(|detector| {
+                        let found = detector(drums_wav);
+                        if let Some(bpm) = found {
+                            send_log(
+                                &tx_aud,
+                                format!("[Audio] Detected BPM from drums stem: {bpm}"),
+                            );
+                        } else {
+                            send_log(
+                                &tx_aud,
+                                "[Audio] Drums stem BPM inconclusive; falling back to full mix.",
+                            );
+                        }
+                        found
+                    });
+
+                    send_progress(&tx_aud, 0.90, "Encoding Vocals & Instrumental MP3s…");
+                    send_log(
+                        &tx_aud,
+                        "[Audio] Encoding [Vocals] and peak-limited [Instrumental] MP3s…",
+                    );
+
+                    let vocals_out = staged_aud
+                        .vocals
+                        .as_ref()
+                        .ok_or_else(|| "Internal error: missing vocals output path".to_owned())?;
+                    let inst_out = staged_aud
+                        .instrumental
+                        .as_ref()
+                        .ok_or_else(|| "Internal error: missing instrumental output path".to_owned())?;
+
+                    let voc_args = build_ffmpeg_mp3_args(vocals_wav, vocals_out);
+                    run_ffmpeg(&ffmpeg_aud, &voc_args, &cancel_aud, "Vocals MP3 encoding")?;
+
+                    let inst_args =
+                        build_ffmpeg_inst_mix_args(&[drums_wav, bass_wav, other_wav], inst_out);
+                    run_ffmpeg(
+                        &ffmpeg_aud,
+                        &inst_args,
+                        &cancel_aud,
+                        "Instrumental mix & MP3 encoding",
+                    )?;
+
+                    send_log(
+                        &tx_aud,
+                        format!(
+                            "[Audio] Stems ready: {}, {}",
+                            vocals_out.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                            inst_out.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                        ),
+                    );
+                    Ok(drums_bpm)
+                })();
+                if res.is_err() {
+                    cancel_aud.store(true, Ordering::Relaxed);
+                }
+                res
             });
 
-            let aud_res = aud_handle
-                .join()
-                .map_err(|_| "Audio worker thread panicked".to_owned())?;
+            let aud_res = match aud_handle.join() {
+                Ok(res) => res,
+                Err(_) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    return Err("Audio worker thread panicked".to_owned());
+                }
+            };
             if aud_res.is_err() {
                 // Signal the video worker to abort immediately too if audio failed/cancelled
                 cancel.store(true, Ordering::Relaxed);
@@ -1578,9 +1668,9 @@ mod tests {
         assert_eq!(is_video_extension(Path::new("track.flac")), Some(false));
         assert_eq!(is_video_extension(Path::new("track.MP3")), Some(false));
 
-        assert!(is_url("https://example.com/watch?v=sample123"));
-        assert!(is_url("  HTTP://example.com/video.mp4 "));
-        assert!(is_url("www.example.com/watch?v=sample123"));
+        assert!(normalize_url("https://example.com/watch?v=sample123").is_some());
+        assert!(normalize_url("  HTTP://example.com/video.mp4 ").is_some());
+        assert!(normalize_url("www.example.com/watch?v=sample123").is_some());
         assert_eq!(
             normalize_url(" www.example.com/watch?v=1 ").as_deref(),
             Some("https://www.example.com/watch?v=1")
@@ -1593,8 +1683,16 @@ mod tests {
             normalize_url_input("http://example.com/track"),
             "http://example.com/track"
         );
-        assert!(!is_url("C:\\Music\\song.mp4"));
-        assert!(!is_url("clip.mp4"));
+        assert!(normalize_url("C:\\Music\\song.mp4").is_none());
+        assert!(normalize_url("clip.mp4").is_none());
+    }
+
+    #[test]
+    fn is_app_bundle_macos_dir_detects_bundle_layout() {
+        assert!(is_app_bundle_macos_dir(Path::new(
+            "/Applications/UltraStar-Creator.app/Contents/MacOS"
+        )));
+        assert!(!is_app_bundle_macos_dir(Path::new("/opt/usc")));
     }
 
     #[test]
