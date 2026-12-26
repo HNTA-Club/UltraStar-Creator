@@ -30,9 +30,10 @@ pub fn read_tags(path: &Path) -> Tags {
     if let Ok(tagged) = lofty::read_from_path(path)
         && let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag())
     {
-        tags.artist = tag.artist().map(|s| s.trim().to_string()).unwrap_or_default();
-        tags.title = tag.title().map(|s| s.trim().to_string()).unwrap_or_default();
-        tags.genre = tag.genre().map(|s| s.trim().to_string()).unwrap_or_default();
+        let clean = |s: &str| s.replace(['\r', '\n'], " ").trim().to_string();
+        tags.artist = tag.artist().map(|s| clean(&s)).unwrap_or_default();
+        tags.title = tag.title().map(|s| clean(&s)).unwrap_or_default();
+        tags.genre = tag.genre().map(|s| clean(&s)).unwrap_or_default();
         tags.year = tag
             .year()
             .filter(|&y| y > 0)
@@ -42,7 +43,7 @@ pub fn read_tags(path: &Path) -> Tags {
 
     if (tags.artist.is_empty() || tags.title.is_empty())
         && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        && let Some((left, right)) = stem.split_once('-')
+        && let Some((left, right)) = stem.split_once(" - ").or_else(|| stem.split_once('-'))
     {
         if tags.artist.is_empty() {
             tags.artist = left.trim().to_string();
@@ -209,9 +210,33 @@ pub fn find_ultrastar_txt_in_dir(dir: &Path, master_audio: Option<&Path>) -> Opt
         if !is_txt {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(file) = fs::File::open(&path) else {
             continue;
         };
+        const MAX_PREFIX: usize = 16 * 1024;
+        let mut bytes = Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, MAX_PREFIX as u64), &mut bytes)
+            .is_err()
+        {
+            continue;
+        }
+        if bytes.len() == MAX_PREFIX {
+            // Avoid splitting a trailing multi-byte UTF-8 character across the read boundary.
+            for trim in 0..=3 {
+                if bytes.len() < trim {
+                    break;
+                }
+                let candidate = &bytes[..bytes.len() - trim];
+                match std::str::from_utf8(candidate) {
+                    Ok(_) => {
+                        bytes.truncate(candidate.len());
+                        break;
+                    }
+                    Err(e) if e.error_len().is_some() => break,
+                    Err(_) => continue,
+                }
+            }
+        }
         let text = crate::song::decode_txt_bytes(&bytes);
         if crate::song::is_ultrastar_txt(&text) {
             candidates.push(path);
@@ -529,6 +554,18 @@ mod tests {
         let p2 = dir.path().join("track01.mp3");
         fs::write(&p2, b"").unwrap();
         assert_eq!(read_tags(&p2), Tags::default());
+
+        let p3 = dir.path().join("A-ha - Take On Me.mp3");
+        fs::write(&p3, b"").unwrap();
+        assert_eq!(
+            read_tags(&p3),
+            Tags {
+                artist: "A-ha".into(),
+                title: "Take On Me".into(),
+                genre: String::new(),
+                year: String::new(),
+            }
+        );
     }
 
     #[test]

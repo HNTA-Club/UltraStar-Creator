@@ -31,24 +31,27 @@ pub struct ParsedSong {
 /// Decodes raw `.txt` bytes as UTF-8 when valid, falling back to Windows-1252.
 /// Strips a leading UTF-8 BOM (`\u{feff}`) if present.
 pub fn decode_txt_bytes(bytes: &[u8]) -> String {
+    const CP1252_HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž',
+        '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
+        'ž', 'Ÿ',
+    ];
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let raw = match std::str::from_utf8(bytes) {
         Ok(s) => s.to_owned(),
         Err(_) => bytes
             .iter()
             .map(|&b| match b {
-                0x85 => '…',
-                0x91 => '‘',
-                0x92 => '’',
-                0x93 => '“',
-                0x94 => '”',
-                0x96 => '–',
-                0x97 => '—',
+                0x80..=0x9F => CP1252_HIGH[usize::from(b - 0x80)],
                 other => other as char,
             })
             .collect(),
     };
-    raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_owned()
+    if let Some(stripped) = raw.strip_prefix('\u{feff}') {
+        stripped.to_owned()
+    } else {
+        raw
+    }
 }
 
 /// Returns `true` when `content` looks like an UltraStar `.txt` song file
@@ -290,9 +293,9 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
                     .filter_map(|tok| tok.parse::<i64>().ok())
                     .collect();
                 if ints.len() >= 2 {
-                    beat_offset += ints[1];
+                    beat_offset = beat_offset.saturating_add(ints[1]);
                 } else if let Some(&b1) = ints.first() {
-                    beat_offset += b1;
+                    beat_offset = beat_offset.saturating_add(b1);
                 }
             }
             continue;
@@ -302,7 +305,7 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
             && !lyric.trim().is_empty()
         {
             cur_notes.push(RawNote {
-                start_beat: start_beat + beat_offset,
+                start_beat: start_beat.saturating_add(beat_offset),
                 len_beats: len_beats.max(1),
                 text: lyric.to_owned(),
             });
@@ -385,31 +388,52 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
             .collect();
     }
 
-    let eff_bpm = if header.bpm > 0.0 { header.bpm } else { 300.0 };
+    let eff_bpm = if header.bpm.is_finite() && header.bpm > 0.0 {
+        header.bpm
+    } else {
+        300.0
+    };
     let mut lyrics_lines: Vec<String> = Vec::with_capacity(ordered.len());
     let mut notes: Vec<Note> = Vec::new();
     let mut syl_idx = 0usize;
 
     for line in ordered {
-        if is_duet {
+        let line_text = if is_duet {
             let tag = match line.role {
                 Role::P1 => "[P1] ",
                 Role::P2 => "[P2] ",
                 Role::Both | Role::Solo => "[BOTH] ",
             };
-            lyrics_lines.push(format!("{tag}{}", line.text));
+            format!("{tag}{}", line.text)
         } else {
-            lyrics_lines.push(line.text);
-        }
+            line.text
+        };
+        let line_syl_start = syl_idx;
+        let line_syl_count = crate::lyrics::syllables(&crate::lyrics::clean(&line_text), is_duet).len();
+        let line_syl_end = line_syl_start + line_syl_count;
+        let line_notes_start = notes.len();
+        lyrics_lines.push(line_text);
 
         for rn in line.notes {
-            let sub = crate::lyrics::syllables(&crate::lyrics::clean(&rn.text), false)
-                .len()
-                .max(1);
+            let sub = crate::lyrics::syllables(&crate::lyrics::clean(&rn.text), false).len();
             let start_ms = gap_ms + (rn.start_beat as f64) * 15000.0 / eff_bpm;
             let dur_ms = (rn.len_beats as f64) * 15000.0 / eff_bpm;
+            if sub == 0 {
+                if notes.len() > line_notes_start
+                    && let Some(last) = notes.last_mut()
+                {
+                    let end_ms = start_ms + dur_ms;
+                    if end_ms > last.start_ms {
+                        last.dur_ms = (end_ms - last.start_ms).max(last.dur_ms);
+                    }
+                }
+                continue;
+            }
             let slice_ms = dur_ms / (sub as f64);
             for k in 0..sub {
+                if syl_idx >= line_syl_end {
+                    break;
+                }
                 notes.push(Note {
                     syllable: syl_idx,
                     start_ms: start_ms + (k as f64) * slice_ms,
@@ -418,6 +442,7 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
                 syl_idx += 1;
             }
         }
+        syl_idx = line_syl_end;
     }
 
     Ok(ParsedSong {
@@ -431,8 +456,8 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
 pub fn render(header: &Header, syllables: &[Syllable], notes: &[Note]) -> String {
     let mut lines: Vec<String> = Vec::new();
 
-    let title = non_empty_or(&header.title, "Unknown Title");
-    let artist = non_empty_or(&header.artist, "Unknown Artist");
+    let title = non_empty_sanitized_or(&header.title, "Unknown Title");
+    let artist = non_empty_sanitized_or(&header.artist, "Unknown Artist");
     lines.push(format!("#TITLE:{title}"));
     lines.push(format!("#ARTIST:{artist}"));
 
@@ -449,27 +474,36 @@ pub fn render(header: &Header, syllables: &[Syllable], notes: &[Note]) -> String
         ("BACKGROUND", &header.background),
         ("VIDEO", &header.video),
     ] {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            lines.push(format!("#{tag}:{trimmed}"));
+        let cleaned = sanitize_header_value(val);
+        if !cleaned.is_empty() {
+            lines.push(format!("#{tag}:{cleaned}"));
         }
     }
 
-    lines.push(format!("#BPM:{}", header.bpm));
-
-    let gap_ms = if notes.is_empty() {
-        0.0
+    let eff_bpm = if header.bpm.is_finite() && header.bpm > 0.0 {
+        header.bpm
     } else {
-        let min_start = notes.iter().map(|n| n.start_ms).fold(f64::INFINITY, f64::min);
+        300.0
+    };
+    lines.push(format!("#BPM:{eff_bpm}"));
+
+    let min_start = notes
+        .iter()
+        .filter(|n| n.syllable < syllables.len() && n.start_ms.is_finite())
+        .map(|n| n.start_ms)
+        .fold(f64::INFINITY, f64::min);
+    let gap_ms = if min_start.is_finite() {
         let rounded = (min_start / 10.0).round() * 10.0;
-        let gap = if rounded == 0.0 { 0.0 } else { rounded };
+        let gap = if rounded <= 0.0 { 0.0 } else { rounded };
         lines.push(format!("#GAP:{gap:.0}"));
         gap
+    } else {
+        0.0
     };
 
     if let Some((p1, p2)) = &header.duet {
-        let s1 = non_empty_or(p1, "Singer 1");
-        let s2 = non_empty_or(p2, "Singer 2");
+        let s1 = non_empty_sanitized_or(p1, "Singer 1");
+        let s2 = non_empty_sanitized_or(p2, "Singer 2");
         lines.push(format!("#DUETSINGERP1:{s1}"));
         lines.push(format!("#P1:{s1}"));
         lines.push(format!("#DUETSINGERP2:{s2}"));
@@ -481,7 +515,7 @@ pub fn render(header: &Header, syllables: &[Syllable], notes: &[Note]) -> String
             syllables,
             notes,
             gap_ms,
-            header.bpm,
+            eff_bpm,
             |role| matches!(role, Role::P1 | Role::Both | Role::Solo),
         );
 
@@ -491,11 +525,11 @@ pub fn render(header: &Header, syllables: &[Syllable], notes: &[Note]) -> String
             syllables,
             notes,
             gap_ms,
-            header.bpm,
+            eff_bpm,
             |role| matches!(role, Role::P2 | Role::Both),
         );
     } else {
-        render_track(&mut lines, syllables, notes, gap_ms, header.bpm, |_| true);
+        render_track(&mut lines, syllables, notes, gap_ms, eff_bpm, |_| true);
     }
 
     lines.push("E".into());
@@ -504,9 +538,17 @@ pub fn render(header: &Header, syllables: &[Syllable], notes: &[Note]) -> String
     out
 }
 
-fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
-    let trimmed = value.trim();
-    if trimmed.is_empty() { fallback } else { trimmed }
+fn sanitize_header_value(value: &str) -> String {
+    value.replace(['\r', '\n'], " ").trim().to_owned()
+}
+
+fn non_empty_sanitized_or(value: &str, fallback: &str) -> String {
+    let cleaned = sanitize_header_value(value);
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
 }
 
 fn render_track(
@@ -531,8 +573,18 @@ fn render_track(
             if !include(syl.role) {
                 return None;
             }
-            let start = (((n.start_ms - gap_ms) * bpm) / 15000.0).round() as i64;
-            let len = ((n.dur_ms * bpm) / 15000.0).round() as i64;
+            let start_f = ((n.start_ms - gap_ms) * bpm) / 15000.0;
+            let len_f = (n.dur_ms * bpm) / 15000.0;
+            let start = if start_f.is_finite() {
+                start_f.round() as i64
+            } else {
+                0
+            };
+            let len = if len_f.is_finite() {
+                len_f.round() as i64
+            } else {
+                1
+            };
             Some(RenderNote {
                 syllable_idx: n.syllable,
                 start: start.max(0),
@@ -551,13 +603,17 @@ fn render_track(
 
     for i in 1..track.len() {
         let need_break = break_between(track[i - 1].syllable_idx, track[i].syllable_idx);
-        let min_start = track[i - 1].start + if need_break { 2 } else { 1 };
+        let min_start = track[i - 1]
+            .start
+            .saturating_add(if need_break { 2 } else { 1 });
         if track[i].start < min_start {
             track[i].start = min_start;
         }
-        let max_prev_end = track[i].start - if need_break { 1 } else { 0 };
-        if track[i - 1].start + track[i - 1].len > max_prev_end {
-            track[i - 1].len = (max_prev_end - track[i - 1].start).max(1);
+        let max_prev_end = track[i]
+            .start
+            .saturating_sub(if need_break { 1 } else { 0 });
+        if track[i - 1].start.saturating_add(track[i - 1].len) > max_prev_end {
+            track[i - 1].len = max_prev_end.saturating_sub(track[i - 1].start).max(1);
         }
     }
 
@@ -565,10 +621,14 @@ fn render_track(
         let rn = &track[i];
         lines.push(format!(": {} {} 0 {}", rn.start, rn.len, rn.text));
         if i + 1 < track.len() && break_between(rn.syllable_idx, track[i + 1].syllable_idx) {
-            let prev_end = rn.start + rn.len;
+            let prev_end = rn.start.saturating_add(rn.len);
             let next_start = track[i + 1].start;
-            let mid = prev_end + (next_start - prev_end) / 2;
-            let break_beat = mid.clamp(prev_end, next_start);
+            let mid = prev_end.saturating_add(next_start.saturating_sub(prev_end) / 2);
+            let break_beat = if prev_end <= next_start {
+                mid.clamp(prev_end, next_start)
+            } else {
+                prev_end
+            };
             lines.push(format!("- {break_beat}"));
         }
     }
@@ -812,5 +872,102 @@ E\n\
         assert!(!is_ultrastar_txt("#TITLE:Only One Header\nHello world\n"));
         assert!(is_ultrastar_txt("#TITLE:Song\n#ARTIST:Band\n"));
         assert!(is_ultrastar_txt("#BPM:240\n"));
+    }
+
+    #[test]
+    fn parse_keeps_alignment_with_dash_melisma_and_all_tag() {
+        let raw = "\
+#TITLE:Dash\n\
+#ARTIST:A\n\
+#BPM:300\n\
+#GAP:0\n\
+: 0 4 0 oh\n\
+: 4 4 0 -\n\
+: 8 4 0 yeah\n\
+- 14\n\
+: 16 4 0 next\n\
+E\n\
+";
+        let parsed = parse(raw, '•').expect("parse dash");
+        let syls = crate::lyrics::syllables(&crate::lyrics::clean(&parsed.lyrics_text), false);
+        assert_eq!(syls.len(), parsed.notes.len());
+        assert_eq!(syls.len(), 3);
+        assert_eq!(parsed.notes[0].start_ms, 0.0);
+        assert_eq!(parsed.notes[0].dur_ms, 400.0); // extended across '-' note
+        assert_eq!(parsed.notes[1].start_ms, 400.0);
+        assert_eq!(parsed.notes[2].start_ms, 800.0);
+
+        let duet_raw = "\
+#TITLE:All\n\
+#ARTIST:A\n\
+#BPM:300\n\
+#GAP:0\n\
+P 1\n\
+: 0 4 0 [All] hey\n\
+- 6\n\
+: 8 4 0 bye\n\
+P 2\n\
+: 0 4 0 [All] hey\n\
+E\n\
+";
+        let duet_parsed = parse(duet_raw, '•').expect("parse duet [All]");
+        let duet_syls =
+            crate::lyrics::syllables(&crate::lyrics::clean(&duet_parsed.lyrics_text), true);
+        let last_note = duet_parsed.notes.last().unwrap();
+        assert_eq!(last_note.start_ms, 400.0);
+        assert!(last_note.syllable < duet_syls.len());
+    }
+
+    #[test]
+    fn parse_and_render_handle_extreme_beats_without_panic() {
+        let raw = "\
+#TITLE:Huge\n\
+#ARTIST:A\n\
+#BPM:300\n\
+#GAP:0\n\
+#RELATIVE:YES\n\
+- 0 9223372036854775807\n\
+: 10 1 0 a\n\
+- 12\n\
+: 9223372036854775807 1 0 b\n\
+E\n\
+";
+        let parsed = parse(raw, '•').expect("parse huge relative");
+        let syls = crate::lyrics::syllables(&crate::lyrics::clean(&parsed.lyrics_text), false);
+        let out = render(&parsed.header, &syls, &parsed.notes);
+        assert!(out.contains("\nE\n"));
+
+        let bad_notes = vec![
+            Note { syllable: 0, start_ms: f64::MAX / 2.0, dur_ms: 1e20 },
+            Note { syllable: 1, start_ms: f64::MAX / 2.0, dur_ms: 10.0 },
+        ];
+        let out2 = render(&h(), &[s("a", Solo, true), s("b", Solo, true)], &bad_notes);
+        assert!(out2.contains("\nE\n"));
+    }
+
+    #[test]
+    fn decode_txt_bytes_maps_full_cp1252_range() {
+        let bytes = [0x63, 0x9C, 0x75, 0x72, 0x20, 0x9A, 0x9E, 0x20, 0x84, 0x80];
+        assert_eq!(decode_txt_bytes(&bytes), "cœur šž „€");
+    }
+
+    #[test]
+    fn render_sanitizes_multiline_headers_negative_gap_and_zero_bpm() {
+        let header = Header {
+            title: "Line 1\r\nLine 2".into(),
+            artist: "Band\nName".into(),
+            bpm: 0.0,
+            ..Default::default()
+        };
+        let syls = vec![s("Hi", Solo, true)];
+        let notes = vec![
+            Note { syllable: 0, start_ms: -200.0, dur_ms: 100.0 },
+            Note { syllable: 99, start_ms: -9999.0, dur_ms: 50.0 },
+        ];
+        let out = render(&header, &syls, &notes);
+        assert!(out.contains("#TITLE:Line 1  Line 2\n"));
+        assert!(out.contains("#ARTIST:Band Name\n"));
+        assert!(out.contains("#BPM:300\n"));
+        assert!(out.contains("#GAP:0\n"));
     }
 }
