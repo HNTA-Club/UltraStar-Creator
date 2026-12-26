@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 
 use libloading::Library;
 
@@ -150,10 +151,48 @@ impl BassLibs {
     pub fn versions(&self) -> (u32, u32) {
         unsafe { ((self.bass_get_version)(), (self.bass_fx_get_version)()) }
     }
+
+    pub fn detect_bpm(&self, path: &Path) -> Option<f64> {
+        let handle = open_stream_platform(self.bass_stream_create_file, path).ok()?;
+        if handle == 0 {
+            return None;
+        }
+        let len_bytes = unsafe { (self.bass_channel_get_length)(handle, BASS_POS_BYTE) };
+        let duration_s =
+            unsafe { (self.bass_channel_bytes2seconds)(handle, len_bytes) }.max(0.0);
+
+        // Use flags = 0 so BPM detection is safe on background worker threads
+        // without Win32 message-loop pumping.
+        let mut raw_bpm = unsafe {
+            (self.bass_fx_bpm_decode_get)(handle, 0.0, duration_s, 0, 0, null_mut(), null_mut())
+        };
+        if raw_bpm <= 0.0 && duration_s > 30.0 {
+            raw_bpm = unsafe {
+                (self.bass_fx_bpm_decode_get)(
+                    handle,
+                    30.0,
+                    60.0_f64.min(duration_s),
+                    0,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+        }
+        unsafe {
+            (self.bass_stream_free)(handle);
+        }
+
+        if raw_bpm.is_finite() && raw_bpm > 0.0 {
+            Some(normalize_bpm(raw_bpm))
+        } else {
+            None
+        }
+    }
 }
 
 pub struct AudioEngine {
-    libs: BassLibs,
+    libs: Arc<BassLibs>,
     stream: u32,
 }
 
@@ -168,7 +207,25 @@ impl AudioEngine {
             let code = unsafe { (libs.bass_error_get_code)() };
             return Err(format!("BASS_Init failed (error {code})"));
         }
-        Ok(Self { libs, stream: 0 })
+        Ok(Self {
+            libs: Arc::new(libs),
+            stream: 0,
+        })
+    }
+
+    pub fn libs(&self) -> Arc<BassLibs> {
+        Arc::clone(&self.libs)
+    }
+
+    pub fn duration_s(&self, path: &Path) -> Result<f64, String> {
+        let handle = self.open_decode_stream(path)?;
+        let len_bytes = unsafe { (self.libs.bass_channel_get_length)(handle, BASS_POS_BYTE) };
+        let duration_s =
+            unsafe { (self.libs.bass_channel_bytes2seconds)(handle, len_bytes) }.max(0.0);
+        unsafe {
+            (self.libs.bass_stream_free)(handle);
+        }
+        Ok(duration_s)
     }
 
     pub fn analyze(&self, path: &Path) -> Result<AudioInfo, String> {
@@ -345,6 +402,11 @@ pub fn normalize_bpm(raw: f32) -> f64 {
     bpm
 }
 
+pub fn scale_bpm(bpm: f64, factor: f64) -> f64 {
+    let scaled = ((bpm * factor) * 10.0).round() / 10.0;
+    scaled.clamp(1.0, 1500.0)
+}
+
 fn sym_err(e: libloading::Error) -> String {
     format!("missing BASS symbol: {e}")
 }
@@ -427,6 +489,16 @@ mod tests {
         assert_eq!(normalize_bpm(125.3), 251.0);
         assert_eq!(normalize_bpm(250.4), 250.5);
         assert_eq!(normalize_bpm(300.0), 300.0);
+    }
+
+    #[test]
+    fn scale_bpm_rounds_and_clamps() {
+        assert_eq!(scale_bpm(150.0, 2.0), 300.0);
+        assert_eq!(scale_bpm(300.0, 0.5), 150.0);
+        assert_eq!(scale_bpm(255.5, 0.5), 127.8);
+        assert_eq!(scale_bpm(1.5, 0.5), 1.0);
+        assert_eq!(scale_bpm(0.8, 0.5), 1.0);
+        assert_eq!(scale_bpm(900.0, 2.0), 1500.0);
     }
 
     #[test]
