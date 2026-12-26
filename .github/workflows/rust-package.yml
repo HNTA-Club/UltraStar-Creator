@@ -10,10 +10,14 @@ concurrency:
 
 jobs:
   package:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-24.04, macos-latest]
+        os: [windows-latest, ubuntu-24.04, macos-14]
     runs-on: ${{ matrix.os }}
     env:
       ORT_CACHE_DIR: ${{ github.workspace }}/.ci-cache/ort
@@ -125,8 +129,13 @@ jobs:
           path: "*-UltraStar-Creator-portable.*"
           if-no-files-found: error
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: "*-UltraStar-Creator-portable.*"
+
   draft_release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     name: Draft GitHub Release
     needs: [package]
     runs-on: ubuntu-24.04
@@ -138,6 +147,10 @@ jobs:
         with:
           path: release-artifacts
           merge-multiple: true
+      - name: Verify at least one archive was produced
+        run: |
+          ls -la release-artifacts
+          test -n "$(find release-artifacts -maxdepth 1 -type f -name '*-UltraStar-Creator-portable.*')"
       - name: Create Draft Release
         uses: ncipollo/release-action@v1
         with:
