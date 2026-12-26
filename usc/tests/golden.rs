@@ -28,7 +28,10 @@ fn run(lyrics_raw: &str, duet: bool, script: &str) -> String {
             let earlier = session.notes();
             session = Session::new(
                 syls.clone(),
-                Filter::try_from(filter_name.trim()).expect("Failed to get filter from name!"),
+                filter_name
+                    .trim()
+                    .parse::<Filter>()
+                    .expect("Failed to get filter from name!"),
                 earlier,
             );
         } else {

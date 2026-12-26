@@ -19,11 +19,11 @@ pub enum Filter {
     BothOnly,
 }
 
-impl TryFrom<&str> for Filter {
+impl std::str::FromStr for Filter {
     // TODO: Return actual error
-    type Error = ();
+    type Err = ();
 
-    fn try_from(filter_name: &str) -> Result<Self, Self::Error> {
+    fn from_str(filter_name: &str) -> Result<Self, Self::Err> {
         Ok(match filter_name {
             "All" => Self::All,
             "P1AndBoth" => Self::P1AndBoth,

@@ -579,10 +579,7 @@ unsafe fn load_bass_library(path: &Path) -> Result<Library, libloading::Error> {
 #[cfg(any(windows, test))]
 fn strip_windows_verbatim_prefix(s: &str) -> Cow<'_, str> {
     s.strip_prefix(r"\\?\UNC\").map_or_else(
-        || {
-            s.strip_prefix(r"\\?\")
-                .map_or_else(|| Cow::Borrowed(s), Cow::Borrowed)
-        },
+        || Cow::Borrowed(s.strip_prefix(r"\\?\").unwrap_or(s)),
         |rest| Cow::Owned(format!(r"\\{rest}")),
     )
 }
