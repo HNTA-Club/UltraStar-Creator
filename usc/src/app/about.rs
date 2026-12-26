@@ -163,7 +163,7 @@ fn show_ffmpeg_about(ui: &mut egui::Ui, installed: bool) {
     ui.label(if installed {
         "Status: Ready (found on PATH or in ./bin/)"
     } else {
-        "Status: Not installed — downloadable on demand from Prepare Media / Split Stems."
+        "Status: Not installed — downloadable on demand from Prepare Media."
     });
     ui.label("Not bundled in release archives; fetched on demand into ./bin/ if missing.");
     ui.label("License: LGPL v2.1+ / GPL v2+ (depending on build configuration)");
@@ -180,7 +180,7 @@ fn show_ytdlp_about(ui: &mut egui::Ui, installed: bool) {
     ui.label(if installed {
         "Status: Ready (found on PATH or in ./bin/)"
     } else {
-        "Status: Not installed — downloadable on demand from Prepare Media / Split Stems."
+        "Status: Not installed — downloadable on demand from Prepare Media."
     });
     ui.label("Not bundled in release archives; fetched on demand into ./bin/ if missing.");
     ui.label("License: The Unlicense (Public Domain)");

@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -25,6 +25,7 @@ pub const CANCELLED_MSG: &str = "Cancelled by user.";
 pub enum SourceMode {
     File,
     Url,
+    ExistingDir,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,15 +90,18 @@ impl ComputeDevice {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DerivedOutputs {
     pub mp3: PathBuf,
     pub muted_mp4: Option<PathBuf>,
-    pub vocals: PathBuf,
-    pub instrumental: PathBuf,
+    pub vocals: Option<PathBuf>,
+    pub instrumental: Option<PathBuf>,
     pub artist: String,
     pub title: String,
+    pub detected_bpm: Option<f64>,
 }
+
+pub type BpmDetector = Arc<dyn Fn(&Path) -> Option<f64> + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct StemsJob {
@@ -107,6 +111,7 @@ pub struct StemsJob {
     pub title: String,
     pub preset: VideoPreset,
     pub device: ComputeDevice,
+    pub split_stems: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +211,17 @@ pub fn binary_filename(name: &str) -> String {
     } else {
         name.to_owned()
     }
+}
+
+pub fn default_songs_dir() -> PathBuf {
+    if let Ok(exe) = env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        return exe_dir.join("output");
+    }
+    env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("output")
 }
 
 pub fn local_bin_dir() -> PathBuf {
@@ -383,14 +399,21 @@ pub fn resolve_song_output_dir(output_dir: &Path, base_name: &str) -> PathBuf {
     }
 }
 
-pub fn derive_output_paths(output_dir: &Path, base_name: &str, has_video: bool) -> DerivedOutputs {
+pub fn derive_output_paths(
+    output_dir: &Path,
+    base_name: &str,
+    has_video: bool,
+    split_stems: bool,
+) -> DerivedOutputs {
     DerivedOutputs {
         mp3: output_dir.join(format!("{base_name}.mp3")),
         muted_mp4: has_video.then(|| output_dir.join(format!("{base_name}_muted.mp4"))),
-        vocals: output_dir.join(format!("{base_name} [Vocals].mp3")),
-        instrumental: output_dir.join(format!("{base_name} [Instrumental].mp3")),
+        vocals: split_stems.then(|| output_dir.join(format!("{base_name} [Vocals].mp3"))),
+        instrumental: split_stems
+            .then(|| output_dir.join(format!("{base_name} [Instrumental].mp3"))),
         artist: String::new(),
         title: String::new(),
+        detected_bpm: None,
     }
 }
 
@@ -667,6 +690,88 @@ fn fill_stereo_window(
     }
 }
 
+fn expected_stem_paths(output_dir: &Path) -> SplitResult {
+    let stem_base = output_dir.join("raw_stem");
+    SplitResult {
+        vocals_path: format!("{}_vocals.wav", stem_base.to_string_lossy()),
+        drums_path: format!("{}_drums.wav", stem_base.to_string_lossy()),
+        bass_path: format!("{}_bass.wav", stem_base.to_string_lossy()),
+        other_path: format!("{}_other.wav", stem_base.to_string_lossy()),
+    }
+}
+
+fn parse_worker_line(line: &str) -> Option<StemsEvent> {
+    if let Some(msg) = line.strip_prefix("LOG ") {
+        return Some(StemsEvent::Log(msg.to_owned()));
+    }
+    if let Some(rest) = line.strip_prefix("PROGRESS ") {
+        let (frac_str, status) = rest.split_once(' ')?;
+        let fraction = frac_str.parse::<f32>().ok()?;
+        return Some(StemsEvent::Progress {
+            fraction: fraction.clamp(0.0, 1.0),
+            status: status.to_owned(),
+        });
+    }
+    None
+}
+
+fn format_worker_event(ev: &StemsEvent) -> Option<String> {
+    match ev {
+        StemsEvent::Log(msg) => {
+            let clean = msg.replace(['\r', '\n'], " ");
+            Some(format!("LOG {clean}\n"))
+        }
+        StemsEvent::Progress { fraction, status } => {
+            let clean = status.replace(['\r', '\n'], " ");
+            Some(format!("PROGRESS {:.4} {clean}\n", fraction.clamp(0.0, 1.0)))
+        }
+        StemsEvent::SetupFinished(_) | StemsEvent::Finished(_) => None,
+    }
+}
+
+fn write_worker_event(ev: &StemsEvent) -> bool {
+    let Some(line) = format_worker_event(ev) else {
+        return true;
+    };
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    handle.write_all(line.as_bytes()).is_ok() && handle.flush().is_ok()
+}
+
+pub fn run_split_stems_worker(pcm_wav: &Path, stems_dir: &Path) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel::<StemsEvent>();
+    let printer = thread::spawn(move || {
+        while let Ok(ev) = rx.recv() {
+            if !write_worker_event(&ev) {
+                break;
+            }
+        }
+    });
+
+    // Write download progress straight to stdout so the global callback never
+    // retains a cloned `Sender` that would keep `rx` open after separation ends.
+    set_download_progress_callback(|downloaded, total| {
+        if total > 0 {
+            let pct = downloaded as f32 / total as f32;
+            write_worker_event(&StemsEvent::Progress {
+                fraction: 0.10 + pct * 0.15,
+                status: format!(
+                    "Downloading HTDemucs model ({:.1} / {:.1} MB)…",
+                    downloaded as f64 / 1_048_576.0,
+                    total as f64 / 1_048_576.0
+                ),
+            });
+        }
+    });
+
+    let res = {
+        let tx_opt = Some(tx);
+        split_file_cancellable(pcm_wav, stems_dir, &AtomicBool::new(false), &tx_opt)
+    };
+    let _ = printer.join();
+    res.map(|_| ())
+}
+
 fn split_file_cancellable(
     input_path: &Path,
     output_dir: &Path,
@@ -675,11 +780,13 @@ fn split_file_cancellable(
 ) -> Result<SplitResult, String> {
     check_cancelled(cancel)?;
     send_log(tx, "[HTDemucs] Resolving & verifying model…");
+    send_progress(tx, 0.12, "Verifying HTDemucs model…");
     let handle =
         ensure_model("htdemucs_ort_v1", None).map_err(|e| format!("Model resolve failed: {e}"))?;
 
     check_cancelled(cancel)?;
     send_log(tx, "[HTDemucs] Preloading ONNX Runtime session…");
+    send_progress(tx, 0.18, "Loading HTDemucs into ONNX Runtime…");
     engine::preload(&handle).map_err(|e| format!("Engine preload failed: {e}"))?;
 
     let mf = engine::manifest();
@@ -713,11 +820,11 @@ fn split_file_cancellable(
         mf.stems.clone()
     };
 
-    let stem_base = output_dir.join("raw_stem");
-    let vocals_out = format!("{}_vocals.wav", stem_base.to_string_lossy());
-    let drums_out = format!("{}_drums.wav", stem_base.to_string_lossy());
-    let bass_out = format!("{}_bass.wav", stem_base.to_string_lossy());
-    let other_out = format!("{}_other.wav", stem_base.to_string_lossy());
+    let expected = expected_stem_paths(output_dir);
+    let vocals_out = expected.vocals_path;
+    let drums_out = expected.drums_path;
+    let bass_out = expected.bass_path;
+    let other_out = expected.other_path;
 
     struct StemOut {
         idx: usize,
@@ -737,6 +844,11 @@ fn split_file_cancellable(
     let mut chunk_done = 0usize;
     let total_chunks = if n <= hop { 1 } else { (n - 1) / hop + 1 };
     let mut first_chunk = true;
+    send_progress(
+        tx,
+        0.25,
+        format!("Separating stems: chunk 1/{total_chunks} (0%)"),
+    );
 
     while pos < n {
         check_cancelled(cancel)?;
@@ -1055,25 +1167,125 @@ pub fn run_tools_setup(
     Ok(())
 }
 
-fn configure_device_env(device: ComputeDevice) {
-    // SAFETY: Called before starting ORT session creation on the worker thread.
-    unsafe {
-        match device {
-            ComputeDevice::Auto => {
-                env::remove_var("STEMMER_FORCE_CPU");
-                env::remove_var("STEMMER_EP_FORCE");
+fn apply_device_env(cmd: &mut Command, device: ComputeDevice) {
+    match device {
+        ComputeDevice::Auto => {
+            cmd.env_remove("STEMMER_FORCE_CPU");
+            cmd.env_remove("STEMMER_EP_FORCE");
+        }
+        ComputeDevice::Cpu => {
+            cmd.env("STEMMER_FORCE_CPU", "1");
+            cmd.env("STEMMER_EP_FORCE", "cpu");
+        }
+        ComputeDevice::DirectML => {
+            cmd.env_remove("STEMMER_FORCE_CPU");
+            cmd.env("STEMMER_EP_FORCE", "directml");
+        }
+        ComputeDevice::CoreML => {
+            cmd.env_remove("STEMMER_FORCE_CPU");
+            cmd.env("STEMMER_EP_FORCE", "coreml");
+        }
+    }
+}
+
+fn split_file_subprocess(
+    input_path: &Path,
+    output_dir: &Path,
+    device: ComputeDevice,
+    cancel: &AtomicBool,
+    tx: &Option<Sender<StemsEvent>>,
+) -> Result<SplitResult, String> {
+    check_cancelled(cancel)?;
+    let exe = env::current_exe()
+        .map_err(|e| format!("Failed to locate current executable for stem worker: {e}"))?;
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("--split-stems")
+        .arg(input_path)
+        .arg(output_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_no_window(&mut cmd);
+    apply_device_env(&mut cmd, device);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("HTDemucs worker: failed to spawn process: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let tx_out = tx.clone();
+    let stdout_handle = thread::spawn(move || {
+        if let Some(pipe) = stdout_pipe {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                if let (Some(ev), Some(sender)) = (parse_worker_line(&line), &tx_out) {
+                    let _ = sender.send(ev);
+                }
             }
-            ComputeDevice::Cpu => {
-                env::set_var("STEMMER_FORCE_CPU", "1");
-                env::set_var("STEMMER_EP_FORCE", "cpu");
+        }
+    });
+
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(CANCELLED_MSG.to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let _ = stdout_handle.join();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                if status.success() {
+                    let expected = expected_stem_paths(output_dir);
+                    for p in [
+                        &expected.vocals_path,
+                        &expected.drums_path,
+                        &expected.bass_path,
+                        &expected.other_path,
+                    ] {
+                        if !Path::new(p).is_file() {
+                            return Err(format!("HTDemucs worker did not produce {p}"));
+                        }
+                    }
+                    return Ok(expected);
+                }
+                let tail: Vec<&str> = stderr
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .rev()
+                    .take(4)
+                    .collect();
+                let summary = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+                return Err(format!(
+                    "HTDemucs separation failed: {}",
+                    if summary.is_empty() {
+                        format!("worker exited with {status}")
+                    } else {
+                        summary
+                    }
+                ));
             }
-            ComputeDevice::DirectML => {
-                env::remove_var("STEMMER_FORCE_CPU");
-                env::set_var("STEMMER_EP_FORCE", "directml");
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(50));
             }
-            ComputeDevice::CoreML => {
-                env::remove_var("STEMMER_FORCE_CPU");
-                env::set_var("STEMMER_EP_FORCE", "coreml");
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("HTDemucs worker: error waiting on process: {e}"));
             }
         }
     }
@@ -1092,6 +1304,7 @@ pub fn process_media(
     job: &StemsJob,
     cancel: Arc<AtomicBool>,
     tx: Option<Sender<StemsEvent>>,
+    bpm_detector: Option<BpmDetector>,
 ) -> Result<DerivedOutputs, String> {
     let ffmpeg_bin = get_ffmpeg_path().ok_or_else(|| {
         "FFmpeg was not found on your system (checked ./bin and PATH). Click 'Check / Download Tools' to install FFmpeg & yt-dlp automatically.".to_owned()
@@ -1119,8 +1332,9 @@ pub fn process_media(
 
         // Stage outputs in temp_dir first so cancelling mid-run leaves output_dir untouched
         let song_dir = resolve_song_output_dir(&job.output_dir, base_name);
-        let staged = derive_output_paths(&temp_dir, base_name, is_video);
-        let mut final_derived = derive_output_paths(&song_dir, base_name, is_video);
+        let staged = derive_output_paths(&temp_dir, base_name, is_video, job.split_stems);
+        let mut final_derived =
+            derive_output_paths(&song_dir, base_name, is_video, job.split_stems);
         final_derived.artist = job.artist.trim().to_owned();
         final_derived.title = job.title.trim().to_owned();
 
@@ -1173,9 +1387,10 @@ pub fn process_media(
             let staged_aud = staged.clone();
             let temp_aud = temp_dir.clone();
             let device = job.device;
+            let split_stems = job.split_stems;
             let cancel_aud = cancel.clone();
 
-            let aud_handle = s.spawn(move || -> Result<(), String> {
+            let aud_handle = s.spawn(move || -> Result<Option<f64>, String> {
                 send_log(
                     &tx_aud,
                     format!(
@@ -1187,29 +1402,17 @@ pub fn process_media(
                 let mp3_args = build_ffmpeg_mp3_args(media_file, &staged_aud.mp3);
                 run_ffmpeg(&ffmpeg_aud, &mp3_args, &cancel_aud, "Master MP3 encoding")?;
 
+                if !split_stems {
+                    send_log(&tx_aud, "[Audio] Stem separation skipped (Advanced Settings).");
+                    send_progress(&tx_aud, 0.90, "Master MP3 ready (stem separation skipped)…");
+                    return Ok(None);
+                }
+
                 let pcm_wav = temp_aud.join(format!("{base_name}_pcm44k.wav"));
                 send_log(&tx_aud, "[Audio] Extracting 44.1 kHz stereo PCM for HTDemucs…");
                 send_progress(&tx_aud, 0.10, "Extracting 44.1 kHz stereo PCM…");
                 let wav_args = build_ffmpeg_pcm_wav_args(media_file, &pcm_wav);
                 run_ffmpeg(&ffmpeg_aud, &wav_args, &cancel_aud, "PCM WAV extraction")?;
-
-                configure_device_env(device);
-
-                let tx_dl = tx_aud.clone();
-                set_download_progress_callback(move |downloaded, total| {
-                    if total > 0 {
-                        let pct = downloaded as f32 / total as f32;
-                        send_progress(
-                            &tx_dl,
-                            0.10 + pct * 0.15,
-                            format!(
-                                "Downloading HTDemucs model ({:.1} / {:.1} MB)…",
-                                downloaded as f64 / 1_048_576.0,
-                                total as f64 / 1_048_576.0
-                            ),
-                        );
-                    }
-                });
 
                 let stems_dir = temp_aud.join("stems");
                 fs::create_dir_all(&stems_dir)
@@ -1218,12 +1421,33 @@ pub fn process_media(
                 send_log(
                     &tx_aud,
                     format!(
-                        "[Audio] Running HTDemucs separation (device: {})…",
+                        "[Audio] Running HTDemucs separation in worker subprocess (device: {})…",
                         device.label()
                     ),
                 );
                 let split_res =
-                    split_file_cancellable(&pcm_wav, &stems_dir, &cancel_aud, &tx_aud)?;
+                    split_file_subprocess(&pcm_wav, &stems_dir, device, &cancel_aud, &tx_aud)?;
+
+                let vocals_wav = Path::new(&split_res.vocals_path);
+                let drums_wav = Path::new(&split_res.drums_path);
+                let bass_wav = Path::new(&split_res.bass_path);
+                let other_wav = Path::new(&split_res.other_path);
+
+                let drums_bpm = bpm_detector.as_ref().and_then(|detector| {
+                    let found = detector(drums_wav);
+                    if let Some(bpm) = found {
+                        send_log(
+                            &tx_aud,
+                            format!("[Audio] Detected BPM from drums stem: {bpm}"),
+                        );
+                    } else {
+                        send_log(
+                            &tx_aud,
+                            "[Audio] Drums stem BPM inconclusive; falling back to full mix.",
+                        );
+                    }
+                    found
+                });
 
                 send_progress(&tx_aud, 0.90, "Encoding Vocals & Instrumental MP3s…");
                 send_log(
@@ -1231,18 +1455,20 @@ pub fn process_media(
                     "[Audio] Encoding [Vocals] and peak-limited [Instrumental] MP3s…",
                 );
 
-                let vocals_wav = Path::new(&split_res.vocals_path);
-                let drums_wav = Path::new(&split_res.drums_path);
-                let bass_wav = Path::new(&split_res.bass_path);
-                let other_wav = Path::new(&split_res.other_path);
+                let vocals_out = staged_aud
+                    .vocals
+                    .as_ref()
+                    .ok_or_else(|| "Internal error: missing vocals output path".to_owned())?;
+                let inst_out = staged_aud
+                    .instrumental
+                    .as_ref()
+                    .ok_or_else(|| "Internal error: missing instrumental output path".to_owned())?;
 
-                let voc_args = build_ffmpeg_mp3_args(vocals_wav, &staged_aud.vocals);
+                let voc_args = build_ffmpeg_mp3_args(vocals_wav, vocals_out);
                 run_ffmpeg(&ffmpeg_aud, &voc_args, &cancel_aud, "Vocals MP3 encoding")?;
 
-                let inst_args = build_ffmpeg_inst_mix_args(
-                    &[drums_wav, bass_wav, other_wav],
-                    &staged_aud.instrumental,
-                );
+                let inst_args =
+                    build_ffmpeg_inst_mix_args(&[drums_wav, bass_wav, other_wav], inst_out);
                 run_ffmpeg(
                     &ffmpeg_aud,
                     &inst_args,
@@ -1254,19 +1480,11 @@ pub fn process_media(
                     &tx_aud,
                     format!(
                         "[Audio] Stems ready: {}, {}",
-                        staged_aud
-                            .vocals
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(""),
-                        staged_aud
-                            .instrumental
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
+                        vocals_out.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                        inst_out.file_name().and_then(|n| n.to_str()).unwrap_or("")
                     ),
                 );
-                Ok(())
+                Ok(drums_bpm)
             });
 
             let aud_res = aud_handle
@@ -1280,8 +1498,9 @@ pub fn process_media(
                 .join()
                 .map_err(|_| "Video worker thread panicked".to_owned())?;
 
-            aud_res?;
+            let detected_bpm = aud_res?;
             vid_res?;
+            final_derived.detected_bpm = detected_bpm;
             Ok(())
         })?;
 
@@ -1292,8 +1511,14 @@ pub fn process_media(
         if let (Some(src_mp4), Some(dst_mp4)) = (&staged.muted_mp4, &final_derived.muted_mp4) {
             move_or_copy(src_mp4, dst_mp4)?;
         }
-        move_or_copy(&staged.vocals, &final_derived.vocals)?;
-        move_or_copy(&staged.instrumental, &final_derived.instrumental)?;
+        if let (Some(src_voc), Some(dst_voc)) = (&staged.vocals, &final_derived.vocals) {
+            move_or_copy(src_voc, dst_voc)?;
+        }
+        if let (Some(src_inst), Some(dst_inst)) =
+            (&staged.instrumental, &final_derived.instrumental)
+        {
+            move_or_copy(src_inst, dst_inst)?;
+        }
 
         send_progress(&tx, 1.0, "Media & stem preparation complete!");
         send_log(&tx, "Media & stem preparation complete!");
@@ -1311,17 +1536,39 @@ mod tests {
     #[test]
     fn derive_paths_for_video_and_audio_only() {
         let dir = Path::new("/tmp/out");
-        let with_vid = derive_output_paths(dir, "MySong", true);
+        let with_vid = derive_output_paths(dir, "MySong", true, true);
         assert_eq!(with_vid.mp3, dir.join("MySong.mp3"));
         assert_eq!(with_vid.muted_mp4, Some(dir.join("MySong_muted.mp4")));
-        assert_eq!(with_vid.vocals, dir.join("MySong [Vocals].mp3"));
+        assert_eq!(with_vid.vocals, Some(dir.join("MySong [Vocals].mp3")));
         assert_eq!(
             with_vid.instrumental,
-            dir.join("MySong [Instrumental].mp3")
+            Some(dir.join("MySong [Instrumental].mp3"))
         );
 
-        let audio_only = derive_output_paths(dir, "MySong", false);
+        let audio_only = derive_output_paths(dir, "MySong", false, true);
         assert_eq!(audio_only.muted_mp4, None);
+        assert_eq!(audio_only.vocals, Some(dir.join("MySong [Vocals].mp3")));
+        assert_eq!(
+            audio_only.instrumental,
+            Some(dir.join("MySong [Instrumental].mp3"))
+        );
+    }
+
+    #[test]
+    fn derive_paths_without_stems() {
+        let dir = Path::new("/tmp/out");
+        let video_no_stems = derive_output_paths(dir, "MySong", true, false);
+        assert_eq!(video_no_stems.mp3, dir.join("MySong.mp3"));
+        assert_eq!(video_no_stems.muted_mp4, Some(dir.join("MySong_muted.mp4")));
+        assert_eq!(video_no_stems.vocals, None);
+        assert_eq!(video_no_stems.instrumental, None);
+        assert_eq!(video_no_stems.detected_bpm, None);
+
+        let audio_no_stems = derive_output_paths(dir, "MySong", false, false);
+        assert_eq!(audio_no_stems.mp3, dir.join("MySong.mp3"));
+        assert_eq!(audio_no_stems.muted_mp4, None);
+        assert_eq!(audio_no_stems.vocals, None);
+        assert_eq!(audio_no_stems.instrumental, None);
     }
 
     #[test]
@@ -1435,5 +1682,62 @@ mod tests {
         assert!(mix_args.iter().any(|a| a.contains(
             "[0:a][1:a][2:a]amix=inputs=3:normalize=0,alimiter=limit=0.99:attack=5:release=50"
         )));
+    }
+
+    #[test]
+    fn parse_worker_line_handles_log_progress_and_noise() {
+        match parse_worker_line("LOG [HTDemucs] Hello world") {
+            Some(StemsEvent::Log(msg)) => assert_eq!(msg, "[HTDemucs] Hello world"),
+            other => panic!("expected Log event, got {other:?}"),
+        }
+        match parse_worker_line("PROGRESS 0.4200 Separating stems: chunk 5/12 (42%)") {
+            Some(StemsEvent::Progress { fraction, status }) => {
+                assert!((fraction - 0.42).abs() < 1e-4);
+                assert_eq!(status, "Separating stems: chunk 5/12 (42%)");
+            }
+            other => panic!("expected Progress event, got {other:?}"),
+        }
+        match parse_worker_line("PROGRESS 1.5000 Over") {
+            Some(StemsEvent::Progress { fraction, .. }) => assert_eq!(fraction, 1.0),
+            other => panic!("expected clamped Progress event, got {other:?}"),
+        }
+        match parse_worker_line("PROGRESS -0.2500 Under") {
+            Some(StemsEvent::Progress { fraction, .. }) => assert_eq!(fraction, 0.0),
+            other => panic!("expected clamped Progress event, got {other:?}"),
+        }
+        assert!(parse_worker_line("PROGRESS not-a-number status").is_none());
+        assert!(parse_worker_line("random ORT stdout chatter").is_none());
+        assert!(parse_worker_line("").is_none());
+    }
+
+    #[test]
+    fn format_worker_event_roundtrips_and_sanitizes_newlines() {
+        let log_line = format_worker_event(&StemsEvent::Log("line1\r\nline2".into())).unwrap();
+        assert_eq!(log_line, "LOG line1  line2\n");
+        match parse_worker_line(log_line.trim_end()) {
+            Some(StemsEvent::Log(msg)) => assert_eq!(msg, "line1  line2"),
+            other => panic!("expected Log event, got {other:?}"),
+        }
+
+        let prog_line = format_worker_event(&StemsEvent::Progress {
+            fraction: 1.5,
+            status: "Done\nnow".into(),
+        })
+        .unwrap();
+        assert_eq!(prog_line, "PROGRESS 1.0000 Done now\n");
+        assert!(format_worker_event(&StemsEvent::SetupFinished(Ok(()))).is_none());
+    }
+
+    #[test]
+    fn expected_stem_paths_builds_all_four_wavs() {
+        let dir = Path::new("/tmp/stems");
+        let res = expected_stem_paths(dir);
+        assert_eq!(
+            Path::new(&res.vocals_path),
+            dir.join("raw_stem_vocals.wav")
+        );
+        assert_eq!(Path::new(&res.drums_path), dir.join("raw_stem_drums.wav"));
+        assert_eq!(Path::new(&res.bass_path), dir.join("raw_stem_bass.wav"));
+        assert_eq!(Path::new(&res.other_path), dir.join("raw_stem_other.wav"));
     }
 }
