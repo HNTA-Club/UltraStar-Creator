@@ -20,6 +20,414 @@ pub struct Header {
     pub duet: Option<(String, String)>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ParsedSong {
+    pub header: Header,
+    pub lyrics_text: String,
+    pub notes: Vec<Note>,
+    pub gap_ms: f64,
+}
+
+/// Decodes raw `.txt` bytes as UTF-8 when valid, falling back to Windows-1252.
+/// Strips a leading UTF-8 BOM (`\u{feff}`) if present.
+pub fn decode_txt_bytes(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let raw = match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| match b {
+                0x85 => '…',
+                0x91 => '‘',
+                0x92 => '’',
+                0x93 => '“',
+                0x94 => '”',
+                0x96 => '–',
+                0x97 => '—',
+                other => other as char,
+            })
+            .collect(),
+    };
+    raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_owned()
+}
+
+/// Returns `true` when `content` looks like an UltraStar `.txt` song file
+/// rather than plain lyrics.
+pub fn is_ultrastar_txt(content: &str) -> bool {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut has_bpm = false;
+    let mut header_hits = 0usize;
+    let mut saw_header = false;
+    let mut seen_non_empty = 0usize;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        seen_non_empty += 1;
+        if seen_non_empty > 80 {
+            break;
+        }
+        if !trimmed.starts_with('#') {
+            if saw_header {
+                break;
+            }
+            continue;
+        }
+        saw_header = true;
+        let Some((key, _)) = trimmed[1..].split_once(':') else {
+            continue;
+        };
+        let key_upper = key.trim().to_ascii_uppercase();
+        if matches!(
+            key_upper.as_str(),
+            "BPM" | "TITLE" | "ARTIST" | "MP3" | "AUDIO" | "GAP"
+        ) {
+            header_hits += 1;
+            if key_upper == "BPM" {
+                has_bpm = true;
+            }
+        }
+    }
+
+    has_bpm || header_hits >= 2
+}
+
+/// Parses an UltraStar note line (`: start len pitch text`, `*`, `F`, `R`, `G`),
+/// stripping at most one space after `pitch` so leading-space lyrics stay intact.
+fn parse_note_line(line: &str) -> Option<(i64, i64, &str)> {
+    let mut chars = line.char_indices();
+    let (_, first) = chars.next()?;
+    let is_note = matches!(first, ':' | '*' | 'F' | 'f' | 'R' | 'r' | 'G' | 'g');
+    if !is_note {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut idx = first.len_utf8();
+    if idx >= bytes.len() || !matches!(bytes[idx], b' ' | b'\t') {
+        return None;
+    }
+
+    let mut nums = [0i64; 3];
+    for slot in &mut nums {
+        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+            idx += 1;
+        }
+        let start = idx;
+        if idx < bytes.len() && bytes[idx] == b'-' {
+            idx += 1;
+        }
+        let digits_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == digits_start {
+            return None;
+        }
+        *slot = line[start..idx].parse::<i64>().ok()?;
+    }
+
+    // Strip at most ONE space separator after pitch (preserve leading space in lyric).
+    if idx < bytes.len() && bytes[idx] == b' ' {
+        idx += 1;
+    }
+    Some((nums[0], nums[1], &line[idx..]))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawTrack {
+    Solo,
+    P1,
+    P2,
+}
+
+#[derive(Clone, Debug)]
+struct RawNote {
+    start_beat: i64,
+    len_beats: i64,
+    text: String,
+}
+
+#[derive(Clone, Debug)]
+struct RawLine {
+    track: RawTrack,
+    first_start_beat: i64,
+    notes: Vec<RawNote>,
+    text: String,
+}
+
+fn join_line_notes(notes: &[RawNote], split_char: char) -> String {
+    let mut out = String::new();
+    for (i, rn) in notes.iter().enumerate() {
+        if i == 0 {
+            out.push_str(rn.text.trim_start());
+        } else {
+            let prev_ends_delim = out.ends_with(' ') || out.ends_with('-');
+            let cur_starts_delim = rn.text.starts_with(' ') || rn.text.starts_with('-');
+            if !prev_ends_delim && !cur_starts_delim {
+                out.push(split_char);
+            }
+            out.push_str(&rn.text);
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let text = normalized.strip_prefix('\u{feff}').unwrap_or(&normalized);
+
+    let mut header = Header::default();
+    let mut gap_ms = 0.0_f64;
+    let mut p1_name = String::new();
+    let mut p2_name = String::new();
+    let mut relative = false;
+
+    let mut raw_lines: Vec<RawLine> = Vec::new();
+    let mut cur_notes: Vec<RawNote> = Vec::new();
+    let mut track = RawTrack::Solo;
+    let mut saw_duet_tracks = false;
+    let mut beat_offset: i64 = 0;
+
+    let flush_line = |cur_notes: &mut Vec<RawNote>, track: RawTrack, raw_lines: &mut Vec<RawLine>| {
+        if cur_notes.is_empty() {
+            return;
+        }
+        let notes = std::mem::take(cur_notes);
+        let joined = join_line_notes(&notes, split_char);
+        if !joined.is_empty() {
+            let first_start_beat = notes[0].start_beat;
+            raw_lines.push(RawLine {
+                track,
+                first_start_beat,
+                notes,
+                text: joined,
+            });
+        }
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            if let Some((key, val)) = rest.split_once(':') {
+                let key_upper = key.trim().to_ascii_uppercase();
+                let value = val.trim();
+                match key_upper.as_str() {
+                    "TITLE" => header.title = value.to_owned(),
+                    "ARTIST" => header.artist = value.to_owned(),
+                    "LANGUAGE" => header.language = value.to_owned(),
+                    "EDITION" => header.edition = value.to_owned(),
+                    "GENRE" => header.genre = value.to_owned(),
+                    "YEAR" => header.year = value.to_owned(),
+                    "CREATOR" => header.creator = value.to_owned(),
+                    "MP3" | "AUDIO" => header.mp3 = value.to_owned(),
+                    "INSTRUMENTAL" => header.instrumental = value.to_owned(),
+                    "VOCALS" => header.vocals = value.to_owned(),
+                    "COVER" => header.cover = value.to_owned(),
+                    "BACKGROUND" => header.background = value.to_owned(),
+                    "VIDEO" => header.video = value.to_owned(),
+                    "BPM" => {
+                        if let Ok(v) = value.replace(',', ".").parse::<f64>()
+                            && v.is_finite()
+                            && v > 0.0
+                        {
+                            header.bpm = v;
+                        }
+                    }
+                    "GAP" => {
+                        if let Ok(v) = value.replace(',', ".").parse::<f64>()
+                            && v.is_finite()
+                        {
+                            gap_ms = v;
+                        }
+                    }
+                    "DUETSINGERP1" | "P1" => p1_name = value.to_owned(),
+                    "DUETSINGERP2" | "P2" => p2_name = value.to_owned(),
+                    "RELATIVE" => {
+                        relative = value.eq_ignore_ascii_case("yes")
+                            || value == "1"
+                            || value.eq_ignore_ascii_case("true");
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if trimmed == "E" || trimmed == "e" {
+            flush_line(&mut cur_notes, track, &mut raw_lines);
+            break;
+        }
+
+        let upper = trimmed.to_ascii_uppercase();
+        if upper == "P 1" || upper == "P1" {
+            flush_line(&mut cur_notes, track, &mut raw_lines);
+            track = RawTrack::P1;
+            saw_duet_tracks = true;
+            beat_offset = 0;
+            continue;
+        }
+        if upper == "P 2" || upper == "P2" {
+            flush_line(&mut cur_notes, track, &mut raw_lines);
+            track = RawTrack::P2;
+            saw_duet_tracks = true;
+            beat_offset = 0;
+            continue;
+        }
+
+        if let Some(after_dash) = trimmed.strip_prefix('-')
+            && (after_dash.is_empty() || after_dash.starts_with(char::is_whitespace))
+        {
+            flush_line(&mut cur_notes, track, &mut raw_lines);
+            if relative {
+                let ints: Vec<i64> = after_dash
+                    .split_whitespace()
+                    .filter_map(|tok| tok.parse::<i64>().ok())
+                    .collect();
+                if ints.len() >= 2 {
+                    beat_offset += ints[1];
+                } else if let Some(&b1) = ints.first() {
+                    beat_offset += b1;
+                }
+            }
+            continue;
+        }
+
+        if let Some((start_beat, len_beats, lyric)) = parse_note_line(line)
+            && !lyric.trim().is_empty()
+        {
+            cur_notes.push(RawNote {
+                start_beat: start_beat + beat_offset,
+                len_beats: len_beats.max(1),
+                text: lyric.to_owned(),
+            });
+        }
+    }
+
+    flush_line(&mut cur_notes, track, &mut raw_lines);
+
+    let is_duet = saw_duet_tracks;
+    struct OrderedLine {
+        role: Role,
+        first_start_beat: i64,
+        notes: Vec<RawNote>,
+        text: String,
+    }
+
+    let mut ordered: Vec<OrderedLine> = Vec::new();
+    if is_duet {
+        header.duet = Some((p1_name, p2_name));
+        let mut p1_lines: Vec<RawLine> = Vec::new();
+        let mut p2_lines: Vec<RawLine> = Vec::new();
+        for rl in raw_lines {
+            match rl.track {
+                RawTrack::P1 | RawTrack::Solo => p1_lines.push(rl),
+                RawTrack::P2 => p2_lines.push(rl),
+            }
+        }
+        let mut p2_matched = vec![false; p2_lines.len()];
+        for l1 in p1_lines {
+            let match_idx = p2_lines.iter().enumerate().find_map(|(idx, l2)| {
+                (!p2_matched[idx]
+                    && l2.first_start_beat == l1.first_start_beat
+                    && l2.text == l1.text)
+                    .then_some(idx)
+            });
+            if let Some(idx) = match_idx {
+                p2_matched[idx] = true;
+                ordered.push(OrderedLine {
+                    role: Role::Both,
+                    first_start_beat: l1.first_start_beat,
+                    notes: l1.notes,
+                    text: l1.text,
+                });
+            } else {
+                ordered.push(OrderedLine {
+                    role: Role::P1,
+                    first_start_beat: l1.first_start_beat,
+                    notes: l1.notes,
+                    text: l1.text,
+                });
+            }
+        }
+        for (idx, l2) in p2_lines.into_iter().enumerate() {
+            if !p2_matched[idx] {
+                ordered.push(OrderedLine {
+                    role: Role::P2,
+                    first_start_beat: l2.first_start_beat,
+                    notes: l2.notes,
+                    text: l2.text,
+                });
+            }
+        }
+        ordered.sort_by_key(|l| {
+            let role_rank = match l.role {
+                Role::P1 => 0u8,
+                Role::P2 => 1u8,
+                Role::Both | Role::Solo => 2u8,
+            };
+            (l.first_start_beat, role_rank)
+        });
+    } else {
+        ordered = raw_lines
+            .into_iter()
+            .map(|l| OrderedLine {
+                role: Role::Solo,
+                first_start_beat: l.first_start_beat,
+                notes: l.notes,
+                text: l.text,
+            })
+            .collect();
+    }
+
+    let eff_bpm = if header.bpm > 0.0 { header.bpm } else { 300.0 };
+    let mut lyrics_lines: Vec<String> = Vec::with_capacity(ordered.len());
+    let mut notes: Vec<Note> = Vec::new();
+    let mut syl_idx = 0usize;
+
+    for line in ordered {
+        if is_duet {
+            let tag = match line.role {
+                Role::P1 => "[P1] ",
+                Role::P2 => "[P2] ",
+                Role::Both | Role::Solo => "[BOTH] ",
+            };
+            lyrics_lines.push(format!("{tag}{}", line.text));
+        } else {
+            lyrics_lines.push(line.text);
+        }
+
+        for rn in line.notes {
+            let sub = crate::lyrics::syllables(&crate::lyrics::clean(&rn.text), false)
+                .len()
+                .max(1);
+            let start_ms = gap_ms + (rn.start_beat as f64) * 15000.0 / eff_bpm;
+            let dur_ms = (rn.len_beats as f64) * 15000.0 / eff_bpm;
+            let slice_ms = dur_ms / (sub as f64);
+            for k in 0..sub {
+                notes.push(Note {
+                    syllable: syl_idx,
+                    start_ms: start_ms + (k as f64) * slice_ms,
+                    dur_ms: slice_ms,
+                });
+                syl_idx += 1;
+            }
+        }
+    }
+
+    Ok(ParsedSong {
+        header,
+        lyrics_text: lyrics_lines.join("\n"),
+        notes,
+        gap_ms,
+    })
+}
+
 pub fn render(header: &Header, syllables: &[Syllable], notes: &[Note]) -> String {
     let mut lines: Vec<String> = Vec::new();
 
@@ -290,5 +698,119 @@ mod tests {
         let notes = [n(0, 1000.0, 100.0), n(1, 1200.0, 100.0), n(2, 2000.0, 100.0)];
         let out = render(&hd, &syl, &notes);
         assert!(out.contains("P 1\n: 0 2 0 Foo \n- 11\n: 20 2 0 Baz\n"), "got:\n{out}");
+    }
+
+    #[test]
+    fn parse_and_roundtrip_solo_song() {
+        let raw = "\
+#TITLE:Test Song\r
+#ARTIST:Test Artist\r
+#LANGUAGE:English\r
+#BPM:300,5\r
+#GAP:1000\r
+: 0 4 0 Hel\r
+* 4 3 2 lo \r
+F 8 4 0 well-\r
+: 12 6 0 known\r
+- 20\r
+: 24 4 0 world\r
+E\r
+";
+        assert!(is_ultrastar_txt(raw));
+        let parsed = parse(raw, '•').expect("parse solo song");
+        assert_eq!(parsed.header.title, "Test Song");
+        assert_eq!(parsed.header.artist, "Test Artist");
+        assert_eq!(parsed.header.language, "English");
+        assert_eq!(parsed.header.bpm, 300.5);
+        assert_eq!(parsed.gap_ms, 1000.0);
+        assert!(parsed.header.duet.is_none());
+        assert_eq!(parsed.lyrics_text, "Hel•lo well-known\nworld");
+
+        let syls = crate::lyrics::syllables(&crate::lyrics::clean(&parsed.lyrics_text), false);
+        assert_eq!(syls.len(), parsed.notes.len());
+        let rerendered = render(&parsed.header, &syls, &parsed.notes);
+        assert!(rerendered.contains("#BPM:300.5\n#GAP:1000\n"));
+        assert!(rerendered.contains(": 0 4 0 Hel\n"));
+        assert!(rerendered.contains(": 4 3 0 lo \n"));
+        assert!(rerendered.contains(": 8 4 0 well-\n"));
+        assert!(rerendered.contains(": 12 6 0 known\n"));
+        assert!(rerendered.contains(": 24 4 0 world\n"));
+    }
+
+    #[test]
+    fn parse_leading_space_style_and_cp1252() {
+        let mut bytes: Vec<u8> = b"\xEF\xBB\xBF#TITLE:Lead\n#ARTIST:A\n#BPM:300\n#GAP:0\n: 0 2 0 Hel\n: 2 2 0 lo\n: 4 4 0  it".to_vec();
+        bytes.push(0x92);
+        bytes.extend_from_slice(b"s\nE\n");
+        let decoded = decode_txt_bytes(&bytes);
+        assert!(!decoded.starts_with('\u{feff}'));
+        assert!(decoded.contains("it’s"));
+
+        let parsed = parse(&decoded, '•').expect("parse leading-space cp1252");
+        assert_eq!(parsed.lyrics_text, "Hel•lo it’s");
+        let syls = crate::lyrics::syllables(&crate::lyrics::clean(&parsed.lyrics_text), false);
+        assert_eq!(syls.len(), parsed.notes.len());
+        assert_eq!(parsed.notes.len(), 3);
+    }
+
+    #[test]
+    fn parse_duet_song_merges_both_lines_and_roundtrips() {
+        let raw = "\
+#TITLE:Duet\n\
+#ARTIST:Duo\n\
+#MP3:d.mp3\n\
+#BPM:300\n\
+#GAP:1000\n\
+#DUETSINGERP1:Ann\n\
+#DUETSINGERP2:Bob\n\
+P 1\n\
+: 0 2 0 Hi\n\
+- 10\n\
+: 20 2 0 All\n\
+P 2\n\
+: 10 2 0 Hey\n\
+- 15\n\
+: 20 2 0 All\n\
+E\n\
+";
+        let parsed = parse(raw, '•').expect("parse duet");
+        assert_eq!(parsed.header.duet, Some(("Ann".into(), "Bob".into())));
+        assert_eq!(parsed.lyrics_text, "[P1] Hi\n[P2] Hey\n[BOTH] All");
+
+        let syls = crate::lyrics::syllables(&crate::lyrics::clean(&parsed.lyrics_text), true);
+        assert_eq!(syls.len(), parsed.notes.len());
+        let out = render(&parsed.header, &syls, &parsed.notes);
+        assert!(out.contains("P 1\n: 0 2 0 Hi\n"));
+        assert!(out.contains(": 20 2 0 All\nP 2\n: 10 2 0 Hey\n"));
+        assert!(out.contains(": 20 2 0 All\nE\n"));
+    }
+
+    #[test]
+    fn parse_relative_timing_file() {
+        let raw = "\
+#TITLE:Rel\n\
+#ARTIST:A\n\
+#BPM:300\n\
+#GAP:0\n\
+#RELATIVE:YES\n\
+: 0 2 0 One\n\
+- 4 10\n\
+: 2 2 0 Two\n\
+E\n\
+";
+        let parsed = parse(raw, '•').expect("parse relative");
+        assert_eq!(parsed.lyrics_text, "One\nTwo");
+        assert_eq!(parsed.notes.len(), 2);
+        // Beat 0 at 300 BPM = 0 ms; offset 10 + beat 2 = beat 12 = 12 * 15000 / 300 = 600 ms.
+        assert_eq!(parsed.notes[0].start_ms, 0.0);
+        assert_eq!(parsed.notes[1].start_ms, 600.0);
+    }
+
+    #[test]
+    fn is_ultrastar_txt_rejects_plain_lyrics() {
+        assert!(!is_ultrastar_txt("Hello world\nThis is just lyrics\n"));
+        assert!(!is_ultrastar_txt("#TITLE:Only One Header\nHello world\n"));
+        assert!(is_ultrastar_txt("#TITLE:Song\n#ARTIST:Band\n"));
+        assert!(is_ultrastar_txt("#BPM:240\n"));
     }
 }

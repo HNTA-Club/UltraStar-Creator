@@ -8,7 +8,7 @@ use eframe::egui;
 
 use super::UscApp;
 use super::artwork::{StagedArtwork, artwork_slot_widget, ctx_has_hovered_files, help_icon};
-use crate::media::{ImageSlot, find_master_audio_in_dir, scan_folder};
+use crate::media::{ImageSlot, find_master_audio_in_dir, find_ultrastar_txt_in_dir, scan_folder};
 use crate::stems::{
     BpmDetector, ComputeDevice, SourceMode, StemsEvent, StemsJob, VideoPreset, get_ffmpeg_path,
     get_ytdlp_path, normalize_url_input, process_media, resolve_base_name, resolve_song_output_dir,
@@ -21,6 +21,9 @@ pub(super) struct StemsModalState {
     pub(super) file_path: String,
     pub(super) url_input: String,
     pub(super) existing_dir_path: String,
+    existing_scan_dir: String,
+    existing_scan_master: Option<PathBuf>,
+    existing_scan_summary: Option<String>,
     pub(super) output_dir_override: Option<PathBuf>,
     pub(super) artist: String,
     pub(super) title: String,
@@ -45,6 +48,9 @@ impl Default for StemsModalState {
             file_path: String::new(),
             url_input: String::new(),
             existing_dir_path: String::new(),
+            existing_scan_dir: String::new(),
+            existing_scan_master: None,
+            existing_scan_summary: None,
             output_dir_override: None,
             artist: String::new(),
             title: String::new(),
@@ -229,7 +235,11 @@ impl UscApp {
                         "Complete! Loaded prepared media into project.".into()
                     };
                     self.stems_modal.open = false;
-                    self.load_audio_with_bpm(derived.mp3, derived.detected_bpm);
+                    let _ = self.load_audio_with_bpm(
+                        derived.mp3,
+                        derived.detected_bpm,
+                        self.lyrics_text.trim().is_empty(),
+                    );
                     if !derived.artist.is_empty() {
                         self.header.artist = derived.artist;
                     }
@@ -303,9 +313,47 @@ impl UscApp {
         let is_existing_mode = self.stems_modal.source_mode == SourceMode::ExistingDir;
         let existing_master = if is_existing_mode {
             let trimmed = self.stems_modal.existing_dir_path.trim();
-            (!trimmed.is_empty())
-                .then(|| find_master_audio_in_dir(Path::new(trimmed)))
-                .flatten()
+            if trimmed != self.stems_modal.existing_scan_dir {
+                self.stems_modal.existing_scan_dir = trimmed.to_owned();
+                if trimmed.is_empty() {
+                    self.stems_modal.existing_scan_master = None;
+                    self.stems_modal.existing_scan_summary = None;
+                } else {
+                    let dir = Path::new(trimmed);
+                    let master = find_master_audio_in_dir(dir);
+                    let summary = master.as_ref().map(|m| {
+                        let media = scan_folder(m);
+                        let mut found = Vec::new();
+                        if media.vocals.is_some() {
+                            found.push("Vocals");
+                        }
+                        if media.instrumental.is_some() {
+                            found.push("Inst");
+                        }
+                        if media.video.is_some() {
+                            found.push("Video");
+                        }
+                        if media.cover.is_some() {
+                            found.push("Cover");
+                        }
+                        if find_ultrastar_txt_in_dir(dir, Some(m)).is_some() {
+                            found.push("UltraStar .txt");
+                        }
+                        let master_name = m
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("audio");
+                        if found.is_empty() {
+                            format!("Found: {master_name}")
+                        } else {
+                            format!("Found: {master_name} (+ {})", found.join(", "))
+                        }
+                    });
+                    self.stems_modal.existing_scan_master = master;
+                    self.stems_modal.existing_scan_summary = summary;
+                }
+            }
+            self.stems_modal.existing_scan_master.clone()
         } else {
             None
         };
@@ -460,30 +508,7 @@ impl UscApp {
                                 },
                             );
                             ui.add_space(4.0);
-                            if let Some(master) = &existing_master {
-                                let media = scan_folder(master);
-                                let mut found = Vec::new();
-                                if media.vocals.is_some() {
-                                    found.push("Vocals");
-                                }
-                                if media.instrumental.is_some() {
-                                    found.push("Inst");
-                                }
-                                if media.video.is_some() {
-                                    found.push("Video");
-                                }
-                                if media.cover.is_some() {
-                                    found.push("Cover");
-                                }
-                                let master_name = master
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("audio");
-                                let summary = if found.is_empty() {
-                                    format!("Found: {master_name}")
-                                } else {
-                                    format!("Found: {master_name} (+ {})", found.join(", "))
-                                };
+                            if let Some(summary) = &self.stems_modal.existing_scan_summary {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(summary)
@@ -890,7 +915,8 @@ impl UscApp {
             });
 
         if let Some(master_path) = open_existing_master {
-            self.load_audio(master_path);
+            let loaded_txt = self.load_audio(master_path);
+            let txt_status = loaded_txt.then(|| self.status.clone());
             let mut saved_art = Vec::new();
             if let Some(cov) = self.stems_modal.staged_cover.take() {
                 self.save_dropped_image(&cov.bytes, ImageSlot::Cover);
@@ -902,7 +928,13 @@ impl UscApp {
             }
             self.stems_modal.open = false;
             self.refresh_output();
-            self.status = if saved_art.is_empty() {
+            self.status = if let Some(msg) = txt_status {
+                if saved_art.is_empty() {
+                    msg
+                } else {
+                    format!("{msg} (saved {})", saved_art.join(" & "))
+                }
+            } else if saved_art.is_empty() {
                 "Opened existing song folder.".into()
             } else {
                 format!(

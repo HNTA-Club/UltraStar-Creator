@@ -188,6 +188,77 @@ pub fn find_master_audio_in_dir(dir: &Path) -> Option<PathBuf> {
     audios.into_iter().next()
 }
 
+pub fn find_ultrastar_txt_in_dir(dir: &Path, master_audio: Option<&Path>) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_txt = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+        if !is_txt {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let text = crate::song::decode_txt_bytes(&bytes);
+        if crate::song::is_ultrastar_txt(&text) {
+            candidates.push(path);
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    candidates.sort_by(|a, b| {
+        let an = a.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        an.to_ascii_lowercase()
+            .cmp(&bn.to_ascii_lowercase())
+            .then_with(|| an.cmp(bn))
+    });
+
+    if let Some(audio_stem) = master_audio
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        && let Some(found) = candidates.iter().find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase() == audio_stem)
+        })
+    {
+        return Some(found.clone());
+    }
+
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some(found) = candidates.iter().find(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase() == dir_name)
+    }) {
+        return Some(found.clone());
+    }
+
+    candidates.into_iter().next()
+}
+
 pub fn scan_folder(audio_path: &Path) -> FolderMedia {
     let mut media = FolderMedia::default();
     let Some(dir) = audio_path.parent() else {
@@ -641,5 +712,29 @@ mod tests {
         fs::write(other.join("track.m4a"), b"").unwrap();
         fs::write(other.join("mix.mp3"), b"").unwrap();
         assert_eq!(find_master_audio_in_dir(&other), Some(other.join("mix.mp3")));
+    }
+
+    #[test]
+    fn find_ultrastar_txt_in_dir_ignores_plain_txt_and_prefers_audio_match() {
+        let tmp = TempDir::new().unwrap();
+        let song_dir = tmp.path().join("Artist - Song");
+        fs::create_dir_all(&song_dir).unwrap();
+
+        fs::write(song_dir.join("notes.txt"), "just plain notes\nnot ultrastar\n").unwrap();
+        assert_eq!(find_ultrastar_txt_in_dir(&song_dir, None), None);
+
+        let us_body = "#TITLE:Song\n#ARTIST:Artist\n#BPM:300\n#GAP:0\n: 0 2 0 Hi\nE\n";
+        fs::write(song_dir.join("aaa.txt"), us_body).unwrap();
+        fs::write(song_dir.join("Artist - Song.txt"), us_body).unwrap();
+        fs::write(song_dir.join("custom.txt"), us_body).unwrap();
+
+        assert_eq!(
+            find_ultrastar_txt_in_dir(&song_dir, Some(&song_dir.join("custom.mp3"))),
+            Some(song_dir.join("custom.txt"))
+        );
+        assert_eq!(
+            find_ultrastar_txt_in_dir(&song_dir, None),
+            Some(song_dir.join("Artist - Song.txt"))
+        );
     }
 }

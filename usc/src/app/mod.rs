@@ -20,11 +20,16 @@ pub(crate) use artwork::{artwork_slot_widget, ctx_has_hovered_files, help_icon};
 use artwork::PendingDroppedImage;
 use crate::audio::AudioEngine;
 use crate::lyrics::{Role, clean, syllabify, syllabify_with_sep, syllables};
-use crate::media::{FolderMedia, ImageSlot, detect_language, dictionaries_dir, read_tags, scan_folder};
+use crate::media::{
+    FolderMedia, ImageSlot, detect_language, dictionaries_dir, find_ultrastar_txt_in_dir,
+    read_tags, scan_folder,
+};
 use crate::romaji::{
     HatsuonMode, LongVowelMode, RomajiConfig, contains_japanese, convert_text_with_romaji,
 };
-use crate::song::{Header, render};
+use crate::song::{
+    Header, ParsedSong, decode_txt_bytes, is_ultrastar_txt, parse as parse_ultrastar_txt, render,
+};
 use crate::stems::default_songs_dir;
 use crate::tapping::{Filter, Note, Session};
 use modals::{FinishModal, FirstRunModal};
@@ -323,19 +328,89 @@ impl UscApp {
         let h = self.effective_header();
         if let Some(session) = &self.session {
             self.output_text = render(&h, session.syllables(), &session.notes());
+        } else if !self.kept_notes.is_empty() {
+            let syls = syllables(&clean(&self.lyrics_text), self.is_duet);
+            self.output_text = render(&h, &syls, &self.kept_notes);
         } else {
             self.output_text = render(&h, &[], &[]);
         }
     }
 
-    fn load_audio(&mut self, path: PathBuf) {
-        self.load_audio_with_bpm(path, None);
+    fn apply_parsed_song(&mut self, parsed: ParsedSong, song_dir: Option<&Path>) {
+        let non_empty = |new_val: String, cur: &mut String| {
+            if !new_val.trim().is_empty() {
+                *cur = new_val;
+            }
+        };
+        non_empty(parsed.header.title, &mut self.header.title);
+        non_empty(parsed.header.artist, &mut self.header.artist);
+        non_empty(parsed.header.language, &mut self.header.language);
+        non_empty(parsed.header.edition, &mut self.header.edition);
+        non_empty(parsed.header.genre, &mut self.header.genre);
+        non_empty(parsed.header.year, &mut self.header.year);
+        non_empty(parsed.header.creator, &mut self.header.creator);
+        if parsed.header.bpm > 0.0 {
+            self.header.bpm = parsed.header.bpm;
+        }
+
+        let apply_media = |new_val: String, cur: &mut String| {
+            if !new_val.trim().is_empty()
+                && song_dir.is_none_or(|dir| dir.join(&new_val).is_file())
+            {
+                *cur = new_val;
+            }
+        };
+        apply_media(parsed.header.cover, &mut self.header.cover);
+        apply_media(parsed.header.background, &mut self.header.background);
+        apply_media(parsed.header.video, &mut self.header.video);
+        apply_media(parsed.header.vocals, &mut self.header.vocals);
+        apply_media(parsed.header.instrumental, &mut self.header.instrumental);
+
+        if let Some((p1, p2)) = parsed.header.duet {
+            self.is_duet = true;
+            self.singer_p1 = if p1.trim().is_empty() {
+                "Singer 1".into()
+            } else {
+                p1
+            };
+            self.singer_p2 = if p2.trim().is_empty() {
+                "Singer 2".into()
+            } else {
+                p2
+            };
+            self.filter = Filter::All;
+        } else {
+            self.is_duet = false;
+            self.filter = Filter::All;
+        }
+
+        self.lyrics_text = parsed.lyrics_text;
+        if self.header.language.trim().is_empty()
+            && !self.lyrics_text.trim().is_empty()
+            && let Some(lang) = detect_language(&self.lyrics_text)
+        {
+            self.header.language = lang.to_string();
+        }
+        self.kept_notes = parsed.notes;
+        self.session = None;
+        if self.audio_path.is_some() {
+            self.state = PlaybackState::Initialized;
+        }
     }
 
-    fn load_audio_with_bpm(&mut self, path: PathBuf, precomputed_bpm: Option<f64>) {
+    pub(super) fn load_audio(&mut self, path: PathBuf) -> bool {
+        self.load_audio_with_bpm(path, None, true)
+    }
+
+    pub(super) fn load_audio_with_bpm(
+        &mut self,
+        path: PathBuf,
+        precomputed_bpm: Option<f64>,
+        load_existing_txt: bool,
+    ) -> bool {
         if !path.is_file() {
             self.status = format!("Audio file not found: {}", path.display());
-            return;
+            return false;
         }
         if let Ok(engine) = &mut self.audio {
             engine.stop();
@@ -353,11 +428,35 @@ impl UscApp {
         let tags = read_tags(&path);
         let media = scan_folder(&path);
 
+        let parsed_txt: Option<(String, ParsedSong)> = if load_existing_txt
+            && let Some(txt_path) = path
+                .parent()
+                .and_then(|d| find_ultrastar_txt_in_dir(d, Some(&path)))
+            && let Ok(bytes) = std::fs::read(&txt_path)
+            && let Ok(parsed) =
+                parse_ultrastar_txt(&decode_txt_bytes(&bytes), self.romaji_cfg.split_char)
+        {
+            let name = txt_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("song.txt")
+                .to_owned();
+            Some((name, parsed))
+        } else {
+            None
+        };
+
+        let effective_bpm = precomputed_bpm.or_else(|| {
+            parsed_txt
+                .as_ref()
+                .and_then(|(_, p)| (p.header.bpm > 0.0).then_some(p.header.bpm))
+        });
+
         let creator = self.header.creator.clone();
-        let mut bpm = precomputed_bpm.unwrap_or(400.0);
+        let mut bpm = effective_bpm.unwrap_or(400.0);
         let mut duration_s = 0.0;
         if let Ok(engine) = &self.audio {
-            if precomputed_bpm.is_some() {
+            if effective_bpm.is_some() {
                 match engine.duration_s(&path) {
                     Ok(dur) => duration_s = dur,
                     Err(err) => self.error_banner = Some(err),
@@ -397,7 +496,7 @@ impl UscApp {
             ..Default::default()
         };
         self.folder_media = media;
-        self.audio_path = Some(path);
+        self.audio_path = Some(path.clone());
         self.monitor_track = MonitorTrack::Mix;
         self.duration_s = duration_s;
         self.session = None;
@@ -409,8 +508,26 @@ impl UscApp {
             PreviewState::Unavailable
         };
         self.finish_modal = None;
-        self.status = "Audio loaded. Paste or open lyrics, then press Play (Ctrl+P).".into();
-        self.refresh_output();
+
+        if let Some((txt_name, parsed)) = parsed_txt {
+            let note_count = parsed.notes.len();
+            self.apply_parsed_song(parsed, path.parent());
+            self.refresh_output();
+            self.status = if note_count > 0 {
+                format!(
+                    "Loaded {txt_name} ({note_count} notes). Edit or press Play (Ctrl+P) to re-tap."
+                )
+            } else {
+                format!(
+                    "Loaded {txt_name} (headers only). Paste lyrics, then press Play (Ctrl+P)."
+                )
+            };
+            true
+        } else {
+            self.status = "Audio loaded. Paste or open lyrics, then press Play (Ctrl+P).".into();
+            self.refresh_output();
+            false
+        }
     }
 
     fn refresh_media(&mut self) {
@@ -828,8 +945,27 @@ impl UscApp {
     fn load_lyrics_file(&mut self, path: &Path) {
         match std::fs::read(path) {
             Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                self.handle_new_lyrics(text);
+                let text = decode_txt_bytes(&bytes);
+                if is_ultrastar_txt(&text)
+                    && let Ok(parsed) = parse_ultrastar_txt(&text, self.romaji_cfg.split_char)
+                {
+                    let note_count = parsed.notes.len();
+                    let txt_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("song.txt");
+                    let song_dir = self
+                        .audio_path
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf);
+                    self.apply_parsed_song(parsed, song_dir.as_deref());
+                    self.refresh_output();
+                    self.status =
+                        format!("Imported UltraStar file {txt_name} ({note_count} notes).");
+                } else {
+                    self.handle_new_lyrics(text);
+                }
             }
             Err(err) => {
                 self.status = format!("Failed to read {}: {err}", path.display());
