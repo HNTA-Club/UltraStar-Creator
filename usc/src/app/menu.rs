@@ -1,7 +1,7 @@
 use eframe::egui;
 use eframe::egui::containers::menu::{MenuButton, MenuConfig, SubMenuButton};
 
-use super::{ThemeMode, UscApp, about};
+use super::{MOD_LABEL, ThemeMode, UscApp, about};
 use crate::romaji::{HatsuonMode, LongVowelMode, convert_text_with_romaji};
 use crate::stems::default_songs_dir;
 
@@ -11,7 +11,10 @@ impl UscApp {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui
-                        .add_enabled(!locked, egui::Button::new("Open Audio... (Ctrl+O)"))
+                        .add_enabled(
+                            !locked,
+                            egui::Button::new(format!("Open Audio... ({MOD_LABEL}+O)")),
+                        )
                         .clicked()
                     {
                         ui.close();
@@ -34,7 +37,7 @@ impl UscApp {
                     if ui
                         .add_enabled(
                             self.audio_path.is_some(),
-                            egui::Button::new("Save UltraStar File... (Ctrl+S)"),
+                            egui::Button::new(format!("Save UltraStar File... ({MOD_LABEL}+S)")),
                         )
                         .clicked()
                     {
@@ -52,7 +55,7 @@ impl UscApp {
                         self.refresh_media();
                     }
                     ui.separator();
-                    if ui.button("Quit (Ctrl+Q)").clicked() {
+                    if ui.button(format!("Quit ({MOD_LABEL}+Q)")).clicked() {
                         ui.close();
                         self.request_close(ctx);
                     }
@@ -72,6 +75,7 @@ impl UscApp {
                                 (ThemeMode::Dark, "Dark"),
                             ] {
                                 if ui.selectable_value(&mut self.theme, mode, label).clicked() {
+                                    ctx.set_theme(self.theme.to_egui());
                                     save_prefs = true;
                                     ui.close();
                                 }
@@ -108,7 +112,19 @@ impl UscApp {
                             )
                             .ui(ui, |ui| {
                                 let sample = "たかい とうきょう ラーメン";
-                                let preview = convert_text_with_romaji(sample, &self.romaji_cfg);
+                                let needs_recompute = self
+                                    .romaji_preview_cache
+                                    .as_ref()
+                                    .is_none_or(|(cfg, _)| cfg != &self.romaji_cfg);
+                                if needs_recompute {
+                                    let text = convert_text_with_romaji(sample, &self.romaji_cfg);
+                                    self.romaji_preview_cache =
+                                        Some((self.romaji_cfg.clone(), text));
+                                }
+                                let preview = self
+                                    .romaji_preview_cache
+                                    .as_ref()
+                                    .map_or("", |(_, s)| s.as_str());
                                 egui::Frame::new()
                                     .fill(ui.visuals().faint_bg_color)
                                     .corner_radius(4.0)
@@ -203,19 +219,15 @@ impl UscApp {
                             .changed()
                         {
                             save_prefs = true;
-                            if let Ok(engine) = &self.audio
-                                && locked
-                            {
-                                let _ = engine.set_tempo((self.speed_pct - 100) as f32);
+                            if locked {
+                                self.apply_tempo((self.speed_pct - 100) as f32);
                             }
                         }
                         if ui.button("Reset Speed (100%)").clicked() {
                             self.speed_pct = 100;
                             save_prefs = true;
-                            if let Ok(engine) = &self.audio
-                                && locked
-                            {
-                                let _ = engine.set_tempo(0.0);
+                            if locked {
+                                self.apply_tempo(0.0);
                             }
                         }
                         if save_prefs {
@@ -223,7 +235,9 @@ impl UscApp {
                         }
                     });
 
-                about::show_menu(ui, &mut self.about_modal);
+                if about::show_menu(ui, &mut self.about_modal) {
+                    self.stems_modal.refresh_tools_status();
+                }
             });
         });
     }

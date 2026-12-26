@@ -6,7 +6,6 @@ use super::artwork::help_icon;
 use super::{PlaybackState, UscApp, about};
 use crate::audio::AudioEngine;
 use crate::media::ImageSlot;
-use crate::stems::{get_ffmpeg_path, get_ytdlp_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FinishModal {
@@ -237,14 +236,59 @@ impl UscApp {
             }
         }
 
+        if let Some(pending_path) = self.pending_audio_load.clone()
+            && !self.confirm_close_modal
+        {
+            let mut cancel = false;
+            let mut save_first = false;
+            let mut discard_and_open = false;
+            let can_save = self.audio_path.is_some();
+
+            egui::Window::new("Unsaved Tapping Progress")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(380.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        "You have unsaved tapping progress. Save it before opening another song?",
+                    );
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                        if can_save && ui.button("Save .txt…").clicked() {
+                            save_first = true;
+                        }
+                        if ui.button("Discard & Open").clicked() {
+                            discard_and_open = true;
+                        }
+                    });
+                });
+
+            if cancel {
+                self.pending_audio_load = None;
+            } else if save_first {
+                self.save_output_dialog();
+                if !self.dirty {
+                    self.pending_audio_load = None;
+                    self.load_audio(pending_path);
+                }
+            } else if discard_and_open {
+                self.pending_audio_load = None;
+                self.load_audio(pending_path);
+            }
+        }
+
         if self.about_modal.is_some() {
             let bass_versions = self.audio.as_ref().ok().map(AudioEngine::versions);
             about::show_modal(
                 ctx,
                 &mut self.about_modal,
                 bass_versions,
-                get_ffmpeg_path().is_some(),
-                get_ytdlp_path().is_some(),
+                self.stems_modal.ffmpeg_ok,
+                self.stems_modal.ytdlp_ok,
             );
         }
     }

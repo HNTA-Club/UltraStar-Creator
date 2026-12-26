@@ -141,8 +141,8 @@ fn language_mode_label(lang: &str) -> &str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn show(
+#[expect(clippy::too_many_arguments, reason = "immediate-mode egui panel state")]
+pub(super) fn show(
     ui: &mut egui::Ui,
     lyrics_text: &mut String,
     font_size: &mut f32,
@@ -435,7 +435,7 @@ fn show_teleprompter(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "immediate-mode egui panel state")]
 fn build_teleprompter_row_job(
     indices: &[usize],
     syls: &[crate::lyrics::Syllable],

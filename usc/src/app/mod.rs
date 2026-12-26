@@ -1,21 +1,24 @@
-pub mod about;
+mod about;
 mod artwork;
-pub mod header;
-pub mod lyrics;
+mod header;
+mod lyrics;
 mod menu;
 mod modals;
 mod prepare_media;
-pub mod tap;
+mod tap;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use eframe::egui;
 
 use crate::app::about::AboutTopic;
-pub use artwork::format_artwork_label;
+#[cfg(test)]
+use artwork::format_artwork_label;
 pub(crate) use artwork::{artwork_slot_widget, ctx_has_hovered_files, help_icon};
 use artwork::PendingDroppedImage;
 use crate::audio::AudioEngine;
@@ -35,14 +38,28 @@ use crate::tapping::{Filter, Note, Session};
 use modals::{FinishModal, FirstRunModal};
 use prepare_media::StemsModalState;
 
+pub(super) const MOD_LABEL: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThemeMode {
+pub(super) enum ThemeMode {
     System,
     Light,
     Dark,
 }
 
 impl ThemeMode {
+    const fn to_egui(self) -> egui::ThemePreference {
+        match self {
+            Self::System => egui::ThemePreference::System,
+            Self::Light => egui::ThemePreference::Light,
+            Self::Dark => egui::ThemePreference::Dark,
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::System => "system",
@@ -61,7 +78,7 @@ impl ThemeMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlaybackState {
+pub(super) enum PlaybackState {
     NoSong,
     Initialized,
     Playing,
@@ -70,7 +87,7 @@ pub enum PlaybackState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreviewState {
+pub(super) enum PreviewState {
     Unavailable,
     Stopped,
     Playing,
@@ -78,7 +95,7 @@ pub enum PreviewState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MonitorTrack {
+pub(super) enum MonitorTrack {
     Mix,
     Vocals,
     Instrumental,
@@ -120,6 +137,12 @@ pub struct UscApp {
     about_modal: Option<AboutTopic>,
     confirm_close_modal: bool,
     allowed_to_close: bool,
+    dirty: bool,
+    pending_audio_load: Option<PathBuf>,
+    bpm_rx: Option<Receiver<(PathBuf, Option<f64>)>>,
+    bpm_handle: Option<JoinHandle<()>>,
+    pending_bpm_path: Option<PathBuf>,
+    romaji_preview_cache: Option<(RomajiConfig, String)>,
     cover_drop_rect: Option<egui::Rect>,
     bg_drop_rect: Option<egui::Rect>,
     setup_completed: bool,
@@ -132,6 +155,7 @@ impl UscApp {
         let settings = load_settings_map();
         let get = |k: &str| settings.get(k).cloned();
         let theme = get("theme").map_or(ThemeMode::System, |s| ThemeMode::from_str(&s));
+        cc.egui_ctx.set_theme(theme.to_egui());
         let creator = get("creator").unwrap_or_default();
         let default_dir = get("default_dir").map(PathBuf::from);
         let input_font_size = get("input_font_size")
@@ -184,6 +208,9 @@ impl UscApp {
         let audio = AudioEngine::new();
         let error_banner = audio.as_ref().err().cloned();
 
+        let mut stems_modal = StemsModalState::default();
+        stems_modal.refresh_tools_status();
+
         let mut app = Self {
             audio,
             audio_path: None,
@@ -220,10 +247,16 @@ impl UscApp {
             error_banner,
             finish_modal: None,
             pending_image: None,
-            stems_modal: StemsModalState::default(),
+            stems_modal,
             about_modal: None,
             confirm_close_modal: false,
             allowed_to_close: false,
+            dirty: false,
+            pending_audio_load: None,
+            bpm_rx: None,
+            bpm_handle: None,
+            pending_bpm_path: None,
+            romaji_preview_cache: None,
             cover_drop_rect: None,
             bg_drop_rect: None,
             setup_completed,
@@ -292,7 +325,64 @@ impl UscApp {
             }
             .to_owned(),
         );
-        write_settings_map(&map);
+        if let Err(err) = write_settings_map(&map) {
+            eprintln!("Failed to save settings: {err}");
+        }
+    }
+
+    fn apply_tempo(&mut self, offset: f32) {
+        if let Ok(engine) = &self.audio
+            && let Err(err) = engine.set_tempo(offset)
+        {
+            self.error_banner = Some(err);
+        }
+    }
+
+    fn request_load_audio(&mut self, path: PathBuf) {
+        if self.dirty && (!self.kept_notes.is_empty() || self.session.is_some()) {
+            self.pending_audio_load = Some(path);
+        } else {
+            self.load_audio(path);
+        }
+    }
+
+    fn poll_bpm_worker(&mut self, ctx: &egui::Context) {
+        let mut received = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.bpm_rx {
+            match rx.try_recv() {
+                Ok(msg) => received = Some(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                }
+            }
+        }
+        if disconnected && received.is_none() {
+            self.bpm_rx = None;
+            if let Some(handle) = self.bpm_handle.take() {
+                let _ = handle.join();
+            }
+        }
+        if let Some((path, detected)) = received {
+            self.bpm_rx = None;
+            if let Some(handle) = self.bpm_handle.take() {
+                let _ = handle.join();
+            }
+            if self.pending_bpm_path.as_ref() == Some(&path)
+                && self.audio_path.as_ref() == Some(&path)
+                && self.session.is_none()
+                && self.kept_notes.is_empty()
+            {
+                self.pending_bpm_path = None;
+                if let Some(bpm) = detected {
+                    self.header.bpm = bpm;
+                    self.refresh_output();
+                }
+            }
+        }
     }
 
     fn should_confirm_close(&self) -> bool {
@@ -455,23 +545,30 @@ impl UscApp {
         let creator = self.header.creator.clone();
         let mut bpm = effective_bpm.unwrap_or(400.0);
         let mut duration_s = 0.0;
+        self.pending_bpm_path = None;
         if let Ok(engine) = &self.audio {
-            if effective_bpm.is_some() {
-                match engine.duration_s(&path) {
-                    Ok(dur) => duration_s = dur,
-                    Err(err) => self.error_banner = Some(err),
-                }
-            } else {
-                match engine.analyze(&path) {
-                    Ok(info) => {
-                        bpm = info.bpm;
-                        duration_s = info.duration_s;
-                    }
-                    Err(err) => {
-                        self.error_banner = Some(err);
-                    }
-                }
+            match engine.duration_s(&path) {
+                Ok(dur) => duration_s = dur,
+                Err(err) => self.error_banner = Some(err),
             }
+            if effective_bpm.is_none() {
+                let libs = engine.libs();
+                let path_bg = path.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.pending_bpm_path = Some(path.clone());
+                self.bpm_rx = Some(rx);
+                if let Some(old) = self.bpm_handle.take() {
+                    std::thread::spawn(move || {
+                        let _ = old.join();
+                    });
+                }
+                self.bpm_handle = Some(std::thread::spawn(move || {
+                    let detected = libs.detect_bpm(&path_bg);
+                    let _ = tx.send((path_bg, detected));
+                }));
+            }
+        } else if let Some(b) = effective_bpm {
+            bpm = b;
         }
 
         let preserved_language = if !self.lyrics_text.trim().is_empty() {
@@ -501,6 +598,7 @@ impl UscApp {
         self.duration_s = duration_s;
         self.session = None;
         self.kept_notes.clear();
+        self.dirty = false;
         self.state = PlaybackState::Initialized;
         self.preview_state = if self.audio.is_ok() {
             PreviewState::Stopped
@@ -515,16 +613,17 @@ impl UscApp {
             self.refresh_output();
             self.status = if note_count > 0 {
                 format!(
-                    "Loaded {txt_name} ({note_count} notes). Edit or press Play (Ctrl+P) to re-tap."
+                    "Loaded {txt_name} ({note_count} notes). Edit or press Play ({MOD_LABEL}+P) to re-tap."
                 )
             } else {
                 format!(
-                    "Loaded {txt_name} (headers only). Paste lyrics, then press Play (Ctrl+P)."
+                    "Loaded {txt_name} (headers only). Paste lyrics, then press Play ({MOD_LABEL}+P)."
                 )
             };
             true
         } else {
-            self.status = "Audio loaded. Paste or open lyrics, then press Play (Ctrl+P).".into();
+            self.status =
+                format!("Audio loaded. Paste or open lyrics, then press Play ({MOD_LABEL}+P).");
             self.refresh_output();
             false
         }
@@ -637,9 +736,11 @@ impl UscApp {
         } else {
             0.0
         };
-        let _ = engine.set_tempo(tempo);
+        let tempo_err = engine.set_tempo(tempo).err();
         engine.seek_ms(pos_ms);
         if was_playing && let Err(err) = engine.resume() {
+            self.error_banner = Some(err);
+        } else if let Some(err) = tempo_err {
             self.error_banner = Some(err);
         }
         if is_tapping {
@@ -731,10 +832,13 @@ impl UscApp {
                     self.error_banner = Some(err);
                     return;
                 }
-                let _ = engine.set_tempo((self.speed_pct - 100) as f32);
+                let tempo_err = engine.set_tempo((self.speed_pct - 100) as f32).err();
                 if let Err(err) = engine.play() {
                     self.error_banner = Some(err);
                     return;
+                }
+                if let Some(err) = tempo_err {
+                    self.error_banner = Some(err);
                 }
 
                 self.session = Some(session);
@@ -748,6 +852,9 @@ impl UscApp {
             PlaybackState::Playing => {
                 if let Ok(engine) = &self.audio {
                     engine.pause();
+                }
+                if let Some(session) = &mut self.session {
+                    session.cancel_press();
                 }
                 self.mouse_tapping = false;
                 self.state = PlaybackState::Paused;
@@ -791,6 +898,7 @@ impl UscApp {
         self.mouse_tapping = false;
         self.session = None;
         self.kept_notes.clear();
+        self.dirty = false;
         self.finish_modal = None;
         if self.audio_path.is_some() {
             self.state = PlaybackState::Initialized;
@@ -828,7 +936,9 @@ impl UscApp {
         };
         let t_ms = engine.position_ms();
         let finished = if let Some(session) = &mut self.session {
-            session.release(t_ms)
+            let done = session.release(t_ms);
+            self.dirty = true;
+            done
         } else {
             false
         };
@@ -859,6 +969,7 @@ impl UscApp {
             return;
         };
         let seek_ms = session.undo();
+        self.dirty = true;
         if let Ok(engine) = &self.audio {
             engine.seek_ms(seek_ms);
         }
@@ -873,6 +984,7 @@ impl UscApp {
             return;
         };
         let seek_ms = session.undo_row();
+        self.dirty = true;
         if let Ok(engine) = &self.audio {
             engine.seek_ms(seek_ms);
             if pause_after && self.state == PlaybackState::Playing {
@@ -899,10 +1011,13 @@ impl UscApp {
                     self.error_banner = Some(err);
                     return;
                 }
-                let _ = engine.set_tempo(0.0);
+                let tempo_err = engine.set_tempo(0.0).err();
                 if let Err(err) = engine.play() {
                     self.error_banner = Some(err);
                     return;
+                }
+                if let Some(err) = tempo_err {
+                    self.error_banner = Some(err);
                 }
                 self.preview_state = PreviewState::Playing;
             }
@@ -928,7 +1043,7 @@ impl UscApp {
             dlg = dlg.set_directory(dir);
         }
         if let Some(path) = dlg.pick_file() {
-            self.load_audio(path);
+            self.request_load_audio(path);
         }
     }
 
@@ -1000,7 +1115,10 @@ impl UscApp {
         }
         if let Some(path) = dlg.save_file() {
             match std::fs::write(&path, self.output_text.as_bytes()) {
-                Ok(()) => self.status = format!("Saved {}", path.display()),
+                Ok(()) => {
+                    self.dirty = false;
+                    self.status = format!("Saved {}", path.display());
+                }
                 Err(err) => self.status = format!("Save failed: {err}"),
             }
         }
@@ -1035,15 +1153,15 @@ impl UscApp {
             };
 
             if pressed && !repeat {
-                if key == egui::Key::Q && modifiers.ctrl && !modifiers.alt {
+                if key == egui::Key::Q && modifiers.command && !modifiers.alt {
                     self.request_close(ctx);
                     return;
                 }
-                if key == egui::Key::O && modifiers.ctrl && !modifiers.alt && !locked {
+                if key == egui::Key::O && modifiers.command && !modifiers.alt && !locked {
                     self.open_audio_dialog();
                     continue;
                 }
-                if key == egui::Key::S && modifiers.ctrl && !modifiers.alt {
+                if key == egui::Key::S && modifiers.command && !modifiers.alt {
                     self.save_output_dialog();
                     continue;
                 }
@@ -1051,12 +1169,12 @@ impl UscApp {
                     self.refresh_media();
                     continue;
                 }
-                if key == egui::Key::P && modifiers.ctrl && !modifiers.alt {
+                if key == egui::Key::P && modifiers.command && !modifiers.alt {
                     self.toggle_play_pause();
                     continue;
                 }
                 if key == egui::Key::R
-                    && modifiers.ctrl
+                    && modifiers.command
                     && !modifiers.alt
                     && matches!(
                         self.state,
@@ -1066,7 +1184,7 @@ impl UscApp {
                     self.reset_tapping();
                     continue;
                 }
-                if modifiers.alt && !modifiers.ctrl && !modifiers.shift && self.is_duet && !locked
+                if modifiers.alt && !modifiers.command && !modifiers.shift && self.is_duet && !locked
                 {
                     match key {
                         egui::Key::Num1 => self.apply_role_assignment(Role::P1),
@@ -1083,7 +1201,7 @@ impl UscApp {
             }
 
             if pressed && !repeat {
-                if key == egui::Key::Z && modifiers.ctrl && !modifiers.alt {
+                if key == egui::Key::Z && modifiers.command && !modifiers.alt {
                     self.on_undo_row(true);
                     continue;
                 }
@@ -1108,7 +1226,6 @@ impl UscApp {
                 }
             } else if !pressed
                 && !repeat
-                && !modifiers.any()
                 && matches!(key, egui::Key::Space | egui::Key::V)
                 && self.state == PlaybackState::Playing
             {
@@ -1124,17 +1241,17 @@ impl eframe::App for UscApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stems_modal.join_worker();
+        self.bpm_rx = None;
+        if let Some(handle) = self.bpm_handle.take() {
+            let _ = handle.join();
+        }
         self.save_settings();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        match self.theme {
-            ThemeMode::System => {}
-            ThemeMode::Light => ctx.set_visuals(egui::Visuals::light()),
-            ThemeMode::Dark => ctx.set_visuals(egui::Visuals::dark()),
-        }
-
         self.poll_stems_worker(ctx);
+        self.poll_bpm_worker(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allowed_to_close {
             if self.should_confirm_close() {
@@ -1195,7 +1312,6 @@ impl eframe::App for UscApp {
                     self.show_prepare_media_panel(ui);
                 } else {
                     let prev_duet = self.is_duet;
-                    let prev_creator = self.header.creator.clone();
                     let stems_progress = self
                         .stems_modal
                         .running
@@ -1227,10 +1343,13 @@ impl eframe::App for UscApp {
                     if act.browse_background {
                         self.browse_artwork_for_slot(ImageSlot::Background, false);
                     }
+                    if act.bpm_changed {
+                        self.pending_bpm_path = None;
+                    }
                     if self.is_duet != prev_duet {
                         self.invalidate_session();
                     } else if act.changed {
-                        if self.header.creator != prev_creator {
+                        if act.creator_changed {
                             self.save_settings();
                         }
                         self.refresh_output();
@@ -1279,11 +1398,8 @@ impl eframe::App for UscApp {
                 {
                     engine.seek_ms(s * 1000.0);
                 }
-                if act.speed_changed
-                    && let Ok(engine) = &self.audio
-                    && locked
-                {
-                    let _ = engine.set_tempo((self.speed_pct - 100) as f32);
+                if act.speed_changed && locked {
+                    self.apply_tempo((self.speed_pct - 100) as f32);
                 }
                 if let Some(new_mon) = act.monitor_changed {
                     self.switch_monitor_track(new_mon);
@@ -1334,11 +1450,11 @@ impl eframe::App for UscApp {
                 self.session.as_ref(),
                 &mut self.header.language,
             );
-            if act.paste
-                && let Ok(mut cb) = arboard::Clipboard::new()
-                && let Ok(text) = cb.get_text()
-            {
-                self.handle_new_lyrics(text);
+            if act.paste {
+                match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                    Ok(text) => self.handle_new_lyrics(text),
+                    Err(err) => self.status = format!("Clipboard unavailable: {err}"),
+                }
             }
             if act.syllabify {
                 self.syllabify_current();
@@ -1392,8 +1508,8 @@ fn configure_cjk_fallback_font(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     {
         for p in [
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
             "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
             "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         ] {
             candidates.push(PathBuf::from(p));
@@ -1433,9 +1549,13 @@ fn configure_cjk_fallback_font(ctx: &egui::Context) {
 }
 
 fn portable_settings_path() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("usc.ini")))
+    std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        if cfg!(target_os = "macos") && dir.ends_with(Path::new("Contents/MacOS")) {
+            return None;
+        }
+        Some(dir.join("usc.ini"))
+    })
 }
 
 fn fallback_settings_path() -> Option<PathBuf> {
@@ -1463,7 +1583,7 @@ fn fallback_settings_path() -> Option<PathBuf> {
     }
 }
 
-pub fn parse_settings_ini(content: &str) -> HashMap<String, String> {
+pub(super) fn parse_settings_ini(content: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -1480,7 +1600,7 @@ pub fn parse_settings_ini(content: &str) -> HashMap<String, String> {
     map
 }
 
-pub fn serialize_settings_ini(map: &BTreeMap<&str, String>) -> String {
+pub(super) fn serialize_settings_ini(map: &BTreeMap<&str, String>) -> String {
     let mut out = String::new();
     for (k, v) in map {
         let clean_v = v.replace(['\r', '\n'], "");
@@ -1506,22 +1626,28 @@ fn load_settings_map() -> HashMap<String, String> {
     HashMap::new()
 }
 
-fn write_settings_map(map: &BTreeMap<&str, String>) {
+fn write_settings_map(map: &BTreeMap<&str, String>) -> Result<(), String> {
     let content = serialize_settings_ini(map);
-    if let Some(portable) = portable_settings_path()
-        && std::fs::write(&portable, &content).is_ok()
-    {
-        return;
+    let mut last_err = None;
+    if let Some(portable) = portable_settings_path() {
+        match std::fs::write(&portable, &content) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = Some(format!("{}: {err}", portable.display())),
+        }
     }
     if let Some(fallback) = fallback_settings_path() {
-        if let Some(parent) = fallback.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = fallback.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            return Err(format!("{}: {err}", parent.display()));
         }
-        let _ = std::fs::write(&fallback, content);
+        return std::fs::write(&fallback, content)
+            .map_err(|err| format!("{}: {err}", fallback.display()));
     }
+    Err(last_err.unwrap_or_else(|| "no writable settings path available".into()))
 }
 
-pub fn should_show_first_run_setup(
+pub(super) fn should_show_first_run_setup(
     setup_completed: bool,
     has_saved_songs_dir: bool,
     creator: &str,
@@ -1529,18 +1655,22 @@ pub fn should_show_first_run_setup(
     !setup_completed && (!has_saved_songs_dir || creator.trim().is_empty())
 }
 
-pub fn needs_close_confirmation(has_audio: bool, stems_running: bool, lyrics_text: &str) -> bool {
+pub(super) fn needs_close_confirmation(
+    has_audio: bool,
+    stems_running: bool,
+    lyrics_text: &str,
+) -> bool {
     has_audio || stems_running || !lyrics_text.trim().is_empty()
 }
 
-pub const fn is_play_enabled(state: PlaybackState) -> bool {
+pub(super) const fn is_play_enabled(state: PlaybackState) -> bool {
     matches!(
         state,
         PlaybackState::Initialized | PlaybackState::Playing | PlaybackState::Paused
     )
 }
 
-pub fn format_time(seconds: f64) -> String {
+pub(super) fn format_time(seconds: f64) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
         return "0:00".into();
     }
@@ -1548,7 +1678,7 @@ pub fn format_time(seconds: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
-pub fn sanitize_filename(name: &str) -> String {
+pub(super) fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| match c {
             '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',

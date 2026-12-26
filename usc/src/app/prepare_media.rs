@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use eframe::egui;
@@ -36,8 +37,11 @@ pub(super) struct StemsModalState {
     pub(super) cancel_flag: Arc<AtomicBool>,
     pub(super) progress: f32,
     pub(super) status_line: String,
-    pub(super) logs: Vec<String>,
+    pub(super) log_text: String,
+    pub(super) ffmpeg_ok: bool,
+    pub(super) ytdlp_ok: bool,
     pub(super) rx: Option<Receiver<StemsEvent>>,
+    pub(super) worker_handle: Option<JoinHandle<()>>,
 }
 
 impl Default for StemsModalState {
@@ -63,14 +67,41 @@ impl Default for StemsModalState {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             progress: 0.0,
             status_line: "Ready.".into(),
-            logs: Vec::new(),
+            log_text: String::new(),
+            ffmpeg_ok: false,
+            ytdlp_ok: false,
             rx: None,
+            worker_handle: None,
         }
+    }
+}
+
+impl StemsModalState {
+    pub(super) fn push_log(&mut self, msg: &str) {
+        if !self.log_text.is_empty() {
+            self.log_text.push('\n');
+        }
+        self.log_text.push_str(msg);
+    }
+
+    pub(super) fn refresh_tools_status(&mut self) {
+        self.ffmpeg_ok = get_ffmpeg_path().is_some();
+        self.ytdlp_ok = get_ytdlp_path().is_some();
+    }
+
+    pub(super) fn join_worker(&mut self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.rx = None;
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+        self.running = false;
     }
 }
 
 impl UscApp {
     pub(super) fn open_stems_modal(&mut self, initial_source: Option<PathBuf>) {
+        self.stems_modal.refresh_tools_status();
         self.stems_modal.open = true;
         if let Some(src) = initial_source {
             self.stems_modal.source_mode = SourceMode::File;
@@ -100,14 +131,15 @@ impl UscApp {
         self.stems_modal.running = true;
         self.stems_modal.progress = 0.05;
         self.stems_modal.status_line = "Checking & downloading FFmpeg / yt-dlp into ./bin…".into();
-        self.stems_modal.logs.clear();
+        self.stems_modal.log_text.clear();
         self.stems_modal.rx = Some(rx);
 
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let tx_done = tx.clone();
             let res = run_tools_setup(false, cancel, Some(tx));
             let _ = tx_done.send(StemsEvent::SetupFinished(res));
         });
+        self.stems_modal.worker_handle = Some(handle);
     }
 
     fn start_stems_processing(&mut self) {
@@ -161,14 +193,15 @@ impl UscApp {
         } else {
             "Starting media preparation (stem splitting off)…".into()
         };
-        self.stems_modal.logs.clear();
+        self.stems_modal.log_text.clear();
         self.stems_modal.rx = Some(rx);
 
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let tx_done = tx.clone();
             let res = process_media(&job, cancel, Some(tx), bpm_detector);
             let _ = tx_done.send(StemsEvent::Finished(res));
         });
+        self.stems_modal.worker_handle = Some(handle);
     }
 
     pub(super) fn cancel_stems_processing(&mut self) {
@@ -178,38 +211,61 @@ impl UscApp {
         self.stems_modal.cancel_flag.store(true, Ordering::Relaxed);
         self.stems_modal.status_line = "Stopping…".into();
         self.stems_modal
-            .logs
-            .push("Cancellation requested by user; stopping workers…".into());
+            .push_log("Cancellation requested by user; stopping workers…");
     }
 
     pub(super) fn poll_stems_worker(&mut self, ctx: &egui::Context) {
         let mut finished_result = None;
         let mut setup_result = None;
+        let mut disconnected = false;
+        let mut new_logs = Vec::new();
         if let Some(rx) = &self.stems_modal.rx {
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    StemsEvent::Log(msg) => {
-                        self.stems_modal.logs.push(msg);
+            loop {
+                match rx.try_recv() {
+                    Ok(StemsEvent::Log(msg)) => {
+                        new_logs.push(msg);
                     }
-                    StemsEvent::Progress { fraction, status } => {
+                    Ok(StemsEvent::Progress { fraction, status }) => {
                         self.stems_modal.progress = fraction;
                         self.stems_modal.status_line = status;
                     }
-                    StemsEvent::SetupFinished(res) => {
+                    Ok(StemsEvent::SetupFinished(res)) => {
                         setup_result = Some(res);
                     }
-                    StemsEvent::Finished(res) => {
+                    Ok(StemsEvent::Finished(res)) => {
                         finished_result = Some(res);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
                 }
             }
         }
+        for msg in new_logs {
+            self.stems_modal.push_log(&msg);
+        }
         if self.stems_modal.running {
             ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        if disconnected && setup_result.is_none() && finished_result.is_none() {
+            self.stems_modal.running = false;
+            self.stems_modal.rx = None;
+            if let Some(handle) = self.stems_modal.worker_handle.take() {
+                let _ = handle.join();
+            }
+            self.stems_modal.status_line = "Worker thread terminated unexpectedly.".into();
+            self.stems_modal
+                .push_log("ERROR: Worker thread terminated unexpectedly.");
         }
         if let Some(res) = setup_result {
             self.stems_modal.running = false;
             self.stems_modal.rx = None;
+            if let Some(handle) = self.stems_modal.worker_handle.take() {
+                let _ = handle.join();
+            }
+            self.stems_modal.refresh_tools_status();
             match res {
                 Ok(()) => {
                     self.stems_modal.progress = 1.0;
@@ -218,16 +274,20 @@ impl UscApp {
                 }
                 Err(err) => {
                     self.stems_modal.status_line = format!("Setup failed: {err}");
-                    self.stems_modal.logs.push(format!("ERROR: {err}"));
+                    self.stems_modal.push_log(&format!("ERROR: {err}"));
                 }
             }
         }
         if let Some(res) = finished_result {
             self.stems_modal.running = false;
             self.stems_modal.rx = None;
+            if let Some(handle) = self.stems_modal.worker_handle.take() {
+                let _ = handle.join();
+            }
             match res {
                 Ok(derived) => {
                     let has_stems = derived.vocals.is_some();
+                    let expected_mp3 = derived.mp3.clone();
                     self.stems_modal.progress = 1.0;
                     self.stems_modal.status_line = if has_stems {
                         "Complete! Loaded separated stems & muted video into project.".into()
@@ -240,6 +300,9 @@ impl UscApp {
                         derived.detected_bpm,
                         self.lyrics_text.trim().is_empty(),
                     );
+                    if self.audio_path.as_deref() != Some(expected_mp3.as_path()) {
+                        return;
+                    }
                     if !derived.artist.is_empty() {
                         self.header.artist = derived.artist;
                     }
@@ -273,7 +336,7 @@ impl UscApp {
                 }
                 Err(err) => {
                     self.stems_modal.status_line = format!("Failed: {err}");
-                    self.stems_modal.logs.push(format!("ERROR: {err}"));
+                    self.stems_modal.push_log(&format!("ERROR: {err}"));
                 }
             }
         }
@@ -285,8 +348,8 @@ impl UscApp {
         let mut setup_clicked = false;
         let mut open_existing_master: Option<PathBuf> = None;
         let running = self.stems_modal.running;
-        let ffmpeg_ok = get_ffmpeg_path().is_some();
-        let ytdlp_ok = get_ytdlp_path().is_some();
+        let ffmpeg_ok = self.stems_modal.ffmpeg_ok;
+        let ytdlp_ok = self.stems_modal.ytdlp_ok;
         let both_tools_ok = ffmpeg_ok && ytdlp_ok;
 
         ui.horizontal(|ui| {
@@ -455,11 +518,18 @@ impl UscApp {
                                 egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("Paste").clicked()
-                                        && let Ok(mut cb) = arboard::Clipboard::new()
-                                        && let Ok(text) = cb.get_text()
-                                    {
-                                        self.stems_modal.url_input = text.trim().to_owned();
+                                    if ui.button("Paste").clicked() {
+                                        match arboard::Clipboard::new()
+                                            .and_then(|mut cb| cb.get_text())
+                                        {
+                                            Ok(text) => {
+                                                self.stems_modal.url_input = text.trim().to_owned();
+                                            }
+                                            Err(err) => {
+                                                self.stems_modal.status_line =
+                                                    format!("Clipboard unavailable: {err}");
+                                            }
+                                        }
                                     }
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.stems_modal.url_input)
@@ -883,7 +953,7 @@ impl UscApp {
                     );
                 }
 
-                if !is_existing_mode && !self.stems_modal.logs.is_empty() {
+                if !is_existing_mode && !self.stems_modal.log_text.is_empty() {
                     ui.add_space(6.0);
                     let used_h = (ui.cursor().top() - content_top).max(0.0);
                     let log_h = (panel_height - used_h - 24.0).max(120.0);
@@ -893,8 +963,7 @@ impl UscApp {
                         .corner_radius(4.0)
                         .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
-                            let log_text = self.stems_modal.logs.join("\n");
-                            let mut readonly = log_text.as_str();
+                            let mut readonly = self.stems_modal.log_text.as_str();
                             egui::ScrollArea::vertical()
                                 .id_salt("stems_log_scroll")
                                 .auto_shrink([false, false])

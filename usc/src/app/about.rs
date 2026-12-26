@@ -1,7 +1,7 @@
 use eframe::egui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AboutTopic {
+pub(super) enum AboutTopic {
     App,
     Bass,
     HtDemucs,
@@ -9,7 +9,7 @@ pub enum AboutTopic {
     YtDlp,
 }
 
-pub fn format_bass_version(v: u32) -> String {
+pub(super) fn format_bass_version(v: u32) -> String {
     let major = (v >> 24) & 0xFF;
     let minor = (v >> 16) & 0xFF;
     let patch = (v >> 8) & 0xFF;
@@ -17,7 +17,8 @@ pub fn format_bass_version(v: u32) -> String {
     format!("{major}.{minor}.{patch}.{rev}")
 }
 
-pub fn show_menu(ui: &mut egui::Ui, active: &mut Option<AboutTopic>) {
+pub(super) fn show_menu(ui: &mut egui::Ui, active: &mut Option<AboutTopic>) -> bool {
+    let mut opened = false;
     ui.menu_button("About", |ui| {
         for (topic, label) in [
             (AboutTopic::App, "About UltraStar Creator"),
@@ -31,13 +32,15 @@ pub fn show_menu(ui: &mut egui::Ui, active: &mut Option<AboutTopic>) {
             }
             if ui.button(label).clicked() {
                 *active = Some(topic);
+                opened = true;
                 ui.close();
             }
         }
     });
+    opened
 }
 
-pub fn show_modal(
+pub(super) fn show_modal(
     ctx: &egui::Context,
     active: &mut Option<AboutTopic>,
     bass_versions: Option<(u32, u32)>,

@@ -35,14 +35,22 @@ pub(crate) fn ctx_has_hovered_files(ctx: &egui::Context) -> bool {
     ctx.input(|i| !i.raw.hovered_files.is_empty())
 }
 
-pub fn format_artwork_label(name_hint: Option<&str>, width: u32, height: u32) -> String {
+pub(crate) fn format_artwork_label(name_hint: Option<&str>, width: u32, height: u32) -> String {
     match name_hint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(name) => format!("{name} ({width}×{height})"),
         None => format!("{width}×{height}"),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+#[expect(clippy::too_many_arguments, reason = "immediate-mode egui panel state")]
 pub(crate) fn artwork_slot_widget(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -178,11 +186,10 @@ impl UscApp {
                 "Load or prepare a song first before dropping a Cover/Background image.".into();
             return;
         }
-        let Ok(img) = image::load_from_memory(&bytes) else {
+        let Some((w, h)) = image_dimensions(&bytes) else {
             self.status = "Dropped file could not be decoded as an image.".into();
             return;
         };
-        let (w, h) = (img.width(), img.height());
         if is_near_square(w, h) {
             self.save_dropped_image(&bytes, ImageSlot::Cover);
         } else {
@@ -195,11 +202,11 @@ impl UscApp {
     }
 
     fn stage_artwork(&mut self, bytes: Vec<u8>, name_hint: Option<&str>, slot: ImageSlot) {
-        let Ok(img) = image::load_from_memory(&bytes) else {
+        let Some((w, h)) = image_dimensions(&bytes) else {
             self.status = "Image file could not be decoded (supported: JPG, PNG, WebP).".into();
             return;
         };
-        let label = format_artwork_label(name_hint, img.width(), img.height());
+        let label = format_artwork_label(name_hint, w, h);
         let staged = StagedArtwork {
             bytes,
             label: label.clone(),
@@ -264,7 +271,7 @@ impl UscApp {
                     .unwrap_or_default();
                 if matches!(ext.as_str(), "mp3" | "ogg" | "m4a") {
                     if !self.stems_modal.running {
-                        self.load_audio(path);
+                        self.request_load_audio(path);
                     }
                 } else if matches!(
                     ext.as_str(),
@@ -296,8 +303,8 @@ impl UscApp {
         if self.stems_modal.open {
             let slot = if let Some(s) = explicit_slot {
                 s
-            } else if let Ok(img) = image::load_from_memory(&bytes)
-                && !is_near_square(img.width(), img.height())
+            } else if let Some((w, h)) = image_dimensions(&bytes)
+                && !is_near_square(w, h)
             {
                 ImageSlot::Background
             } else {

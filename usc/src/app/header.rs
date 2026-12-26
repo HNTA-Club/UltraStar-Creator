@@ -165,18 +165,20 @@ pub const SONGS_GENRES: &[&str] = &[
 ];
 
 #[derive(Default)]
-pub struct HeaderActions {
-    pub prepare_stems: bool,
-    pub refresh_media: bool,
-    pub browse_cover: bool,
-    pub browse_background: bool,
-    pub cover_drop_rect: Option<egui::Rect>,
-    pub bg_drop_rect: Option<egui::Rect>,
-    pub changed: bool,
+pub(super) struct HeaderActions {
+    pub(super) prepare_stems: bool,
+    pub(super) refresh_media: bool,
+    pub(super) browse_cover: bool,
+    pub(super) browse_background: bool,
+    pub(super) cover_drop_rect: Option<egui::Rect>,
+    pub(super) bg_drop_rect: Option<egui::Rect>,
+    pub(super) changed: bool,
+    pub(super) creator_changed: bool,
+    pub(super) bpm_changed: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn show(
+#[expect(clippy::too_many_arguments, reason = "immediate-mode egui panel state")]
+pub(super) fn show(
     ui: &mut egui::Ui,
     header: &mut Header,
     is_duet: &mut bool,
@@ -234,9 +236,10 @@ pub fn show(
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(
-                        "Have an existing MP3 folder? Use File → Open Audio… (Ctrl+O) or drop the .mp3 here.",
-                    )
+                    egui::RichText::new(format!(
+                        "Have an existing MP3 folder? Use File → Open Audio… ({}+O) or drop the .mp3 here.",
+                        super::MOD_LABEL
+                    ))
                     .small()
                     .weak(),
                 );
@@ -271,7 +274,10 @@ pub fn show(
                         actions.changed |=
                             combo_preset_row(ui, "Genre:", &mut header.genre, SONGS_GENRES);
                         actions.changed |= text_row(ui, "Year:", &mut header.year);
-                        actions.changed |= text_row(ui, "Creator:", &mut header.creator);
+                        if text_row(ui, "Creator:", &mut header.creator) {
+                            actions.changed = true;
+                            actions.creator_changed = true;
+                        }
 
                         ui.label("MP3:");
                         ui.add(
@@ -305,6 +311,7 @@ pub fn show(
                                 .changed()
                             {
                                 actions.changed = true;
+                                actions.bpm_changed = true;
                             }
                             if ui
                                 .small_button("÷2")
@@ -313,6 +320,7 @@ pub fn show(
                             {
                                 header.bpm = crate::audio::scale_bpm(header.bpm, 0.5);
                                 actions.changed = true;
+                                actions.bpm_changed = true;
                             }
                             if ui
                                 .small_button("×2")
@@ -321,6 +329,7 @@ pub fn show(
                             {
                                 header.bpm = crate::audio::scale_bpm(header.bpm, 2.0);
                                 actions.changed = true;
+                                actions.bpm_changed = true;
                             }
                         });
                         ui.end_row();
