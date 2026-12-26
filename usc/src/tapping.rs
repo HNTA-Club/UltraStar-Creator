@@ -20,7 +20,7 @@ pub enum Filter {
 }
 
 impl Filter {
-    const fn includes(self, role: Role) -> bool {
+    pub const fn includes(self, role: Role) -> bool {
         matches!(
             (self, role),
             (_, Role::Solo)
@@ -31,6 +31,102 @@ impl Filter {
                 | (Filter::P2Only, Role::P2)
                 | (Filter::BothOnly, Role::Both)
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DuetProgress {
+    pub p1_tapped: usize,
+    pub p1_total: usize,
+    pub p2_tapped: usize,
+    pub p2_total: usize,
+    pub both_tapped: usize,
+    pub both_total: usize,
+}
+
+impl DuetProgress {
+    pub fn compute(syllables: &[Syllable], notes: &[Note]) -> Self {
+        let mut tapped = vec![false; syllables.len()];
+        for n in notes {
+            if let Some(slot) = tapped.get_mut(n.syllable) {
+                *slot = true;
+            }
+        }
+        let mut p = Self::default();
+        for (i, s) in syllables.iter().enumerate() {
+            let is_tapped = tapped[i];
+            match s.role {
+                Role::P1 => {
+                    p.p1_total += 1;
+                    if is_tapped {
+                        p.p1_tapped += 1;
+                    }
+                }
+                Role::P2 => {
+                    p.p2_total += 1;
+                    if is_tapped {
+                        p.p2_tapped += 1;
+                    }
+                }
+                Role::Both => {
+                    p.both_total += 1;
+                    if is_tapped {
+                        p.both_tapped += 1;
+                    }
+                }
+                Role::Solo => {}
+            }
+        }
+        p
+    }
+
+    pub const fn total_tapped(self) -> usize {
+        self.p1_tapped + self.p2_tapped + self.both_tapped
+    }
+
+    pub const fn total_syllables(self) -> usize {
+        self.p1_total + self.p2_total + self.both_total
+    }
+
+    pub const fn p1_remaining(self) -> usize {
+        self.p1_total - self.p1_tapped
+    }
+
+    pub const fn p2_remaining(self) -> usize {
+        self.p2_total - self.p2_tapped
+    }
+
+    pub const fn both_remaining(self) -> usize {
+        self.both_total - self.both_tapped
+    }
+
+    pub const fn has_untapped(self) -> bool {
+        self.total_tapped() < self.total_syllables()
+    }
+
+    pub const fn p1_track_empty(self) -> bool {
+        self.p1_total + self.both_total == 0
+    }
+
+    pub const fn p2_track_empty(self) -> bool {
+        self.p2_total + self.both_total == 0
+    }
+
+    pub const fn recommended_next_filter(self) -> Option<Filter> {
+        match (
+            self.p1_remaining() > 0,
+            self.p2_remaining() > 0,
+            self.both_remaining() > 0,
+        ) {
+            (false, true, false) => Some(Filter::P2Only),
+            (false, true, true) => Some(Filter::P2AndBoth),
+            (true, false, false) => Some(Filter::P1Only),
+            (true, false, true) => Some(Filter::P1AndBoth),
+            (false, false, true) => Some(Filter::BothOnly),
+            (true, true, true) => Some(Filter::P1AndBoth),
+            (true, true, false) => Some(Filter::P1Only),
+            (false, false, false) => None,
+        }
     }
 }
 
@@ -151,6 +247,10 @@ impl Session {
 
     pub const fn is_pressed(&self) -> bool {
         self.pressed.is_some()
+    }
+
+    pub fn duet_progress(&self) -> DuetProgress {
+        DuetProgress::compute(&self.syllables, &self.notes())
     }
 
     pub fn queued_lines(&self) -> (Vec<Vec<usize>>, usize) {
@@ -422,5 +522,75 @@ mod tests {
         s.release(400.0);
         assert_eq!(s.queued_lines().1, 1);
         assert_eq!(s.current(), Some(3));
+    }
+
+    #[test]
+    fn duet_progress_tracks_roles_and_recommends_next_filter() {
+        let syls = vec![
+            Syllable {
+                text: "a".into(),
+                role: Role::P1,
+                line_end: true,
+            },
+            Syllable {
+                text: "b".into(),
+                role: Role::P2,
+                line_end: true,
+            },
+            Syllable {
+                text: "c".into(),
+                role: Role::Both,
+                line_end: true,
+            },
+        ];
+        let note = |syllable| Note {
+            syllable,
+            start_ms: 100.0,
+            dur_ms: 100.0,
+        };
+
+        // P1 tapped -> P2 + Both remaining
+        let p = DuetProgress::compute(&syls, &[note(0)]);
+        assert!(p.has_untapped());
+        assert_eq!(p.p1_tapped, 1);
+        assert_eq!(p.p2_tapped, 0);
+        assert_eq!(p.both_tapped, 0);
+        assert_eq!(p.recommended_next_filter(), Some(Filter::P2AndBoth));
+
+        // P1 + Both tapped -> P2 only remaining
+        let p = DuetProgress::compute(&syls, &[note(0), note(2)]);
+        assert!(p.has_untapped());
+        assert_eq!(p.recommended_next_filter(), Some(Filter::P2Only));
+
+        // P2 + Both tapped -> P1 only remaining
+        let p = DuetProgress::compute(&syls, &[note(1), note(2)]);
+        assert!(p.has_untapped());
+        assert_eq!(p.recommended_next_filter(), Some(Filter::P1Only));
+
+        // P2 tapped -> P1 + Both remaining
+        let p = DuetProgress::compute(&syls, &[note(1)]);
+        assert_eq!(p.recommended_next_filter(), Some(Filter::P1AndBoth));
+
+        // P1 + P2 tapped -> Both only remaining
+        let p = DuetProgress::compute(&syls, &[note(0), note(1)]);
+        assert_eq!(p.recommended_next_filter(), Some(Filter::BothOnly));
+
+        // All tapped -> complete, no recommendation
+        let p = DuetProgress::compute(&syls, &[note(0), note(1), note(2)]);
+        assert!(!p.has_untapped());
+        assert!(!p.p1_track_empty());
+        assert!(!p.p2_track_empty());
+        assert_eq!(p.recommended_next_filter(), None);
+
+        // Missing P2 lyrics in duet mode
+        let p1_only = vec![Syllable {
+            text: "a".into(),
+            role: Role::P1,
+            line_end: true,
+        }];
+        let p = DuetProgress::compute(&p1_only, &[note(0)]);
+        assert!(!p.has_untapped());
+        assert!(!p.p1_track_empty());
+        assert!(p.p2_track_empty());
     }
 }

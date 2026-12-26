@@ -3,14 +3,66 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use super::artwork::help_icon;
-use super::{PlaybackState, UscApp, about};
+use super::{PlaybackState, UscApp, about, tap};
 use crate::audio::AudioEngine;
 use crate::media::ImageSlot;
+use crate::tapping::{DuetProgress, Filter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FinishModal {
-    DuetPass { tapped: usize, total: usize },
-    SongComplete,
+    DuetPass {
+        progress: DuetProgress,
+        finished_filter: Filter,
+    },
+    DuetMissingTrack {
+        progress: DuetProgress,
+        finished_filter: Filter,
+    },
+    SongComplete {
+        duet: Option<DuetProgress>,
+        finished_filter: Filter,
+    },
+}
+
+fn render_duet_summary(ui: &mut egui::Ui, progress: DuetProgress, p1_name: &str, p2_name: &str) {
+    let label_for = |name: &str, fallback: &str| {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            fallback.to_owned()
+        } else {
+            format!("{fallback} ({trimmed})")
+        }
+    };
+    let status_line = |ui: &mut egui::Ui, label: &str, tapped: usize, total: usize| {
+        let suffix = if tapped == total {
+            "✓ done"
+        } else if tapped == 0 {
+            "not tapped yet"
+        } else {
+            "incomplete"
+        };
+        ui.label(format!("• {label}: {tapped}/{total} syllables ({suffix})"));
+    };
+
+    if progress.p1_total > 0 {
+        status_line(
+            ui,
+            &label_for(p1_name, "P1"),
+            progress.p1_tapped,
+            progress.p1_total,
+        );
+    }
+    if progress.p2_total > 0 {
+        status_line(
+            ui,
+            &label_for(p2_name, "P2"),
+            progress.p2_tapped,
+            progress.p2_total,
+        );
+    }
+    if progress.both_total > 0 {
+        status_line(ui, "Both", progress.both_tapped, progress.both_total);
+    }
 }
 
 pub(super) struct FirstRunModal {
@@ -56,47 +108,139 @@ impl UscApp {
         }
 
         if let Some(modal) = self.finish_modal {
+            let mut next_filter_to_prepare: Option<Filter> = None;
+            let mut filter_to_retap: Option<Filter> = None;
+            let mut close_only = false;
+            let mut save_now = false;
+            let mut reset_all = false;
+
             egui::Window::new(match modal {
-                FinishModal::DuetPass { .. } => "Pass Finished",
-                FinishModal::SongComplete => "Tapping Finished",
+                FinishModal::DuetPass { .. } => "Duet Pass Finished",
+                FinishModal::DuetMissingTrack { .. } => "Duet Track Missing",
+                FinishModal::SongComplete { .. } => "Tapping Finished",
             })
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| match modal {
-                FinishModal::DuetPass { tapped, total } => {
-                    ui.label(format!(
-                        "Finished tapping this pass ({tapped}/{total} syllables tapped overall).\nSwitch singer filter to continue tapping another singer, or save."
-                    ));
+                FinishModal::DuetPass {
+                    progress,
+                    finished_filter,
+                } => {
+                    ui.label("This duet pass is done, but some tracks are still untapped:");
+                    ui.add_space(4.0);
+                    render_duet_summary(ui, progress, &self.singer_p1, &self.singer_p2);
+                    if progress.p1_track_empty() {
+                        ui.add_space(4.0);
+                        ui.label("Note: P1 has no lyrics tagged yet ([P1] or [Both]).");
+                    }
+                    if progress.p2_track_empty() {
+                        ui.add_space(4.0);
+                        ui.label("Note: P2 has no lyrics tagged yet ([P2] or [Both]).");
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Continue With Another Singer").clicked() {
-                            self.state = PlaybackState::Initialized;
-                            self.finish_modal = None;
+                        if let Some(next_filter) = progress.recommended_next_filter() {
+                            let label = format!("Continue: {}", tap::filter_label(next_filter));
+                            if ui.button(egui::RichText::new(label).strong()).clicked() {
+                                next_filter_to_prepare = Some(next_filter);
+                            }
+                        } else if ui.button("Continue With Another Singer").clicked() {
+                            close_only = true;
                         }
-                        if ui.button("Save UltraStar File").clicked() {
-                            self.state = PlaybackState::Initialized;
-                            self.finish_modal = None;
-                            self.save_output_dialog();
+                        if ui.button("Re-tap This Pass").clicked() {
+                            filter_to_retap = Some(finished_filter);
+                        }
+                        if ui.button("Close").clicked() {
+                            close_only = true;
                         }
                     });
                 }
-                FinishModal::SongComplete => {
-                    ui.label("Congratulations! You successfully tapped this song.");
+                FinishModal::DuetMissingTrack {
+                    progress,
+                    finished_filter,
+                } => {
+                    let missing = match (progress.p1_track_empty(), progress.p2_track_empty()) {
+                        (true, true) => "Neither P1 nor P2 has lyrics assigned yet.",
+                        (true, false) => "P1 has no lyrics assigned yet.",
+                        (false, true) => "P2 has no lyrics assigned yet.",
+                        (false, false) => "A duet track has no lyrics assigned yet.",
+                    };
+                    ui.label(format!(
+                        "{missing} Tag lines with [P1]/[P2]/[Both] in the lyrics editor (or uncheck Duet song) before saving."
+                    ));
+                    ui.add_space(4.0);
+                    render_duet_summary(ui, progress, &self.singer_p1, &self.singer_p2);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Try Again (Reset)").clicked() {
-                            self.finish_modal = None;
-                            self.reset_tapping();
+                        if ui
+                            .button(egui::RichText::new("Back to Editor").strong())
+                            .clicked()
+                        {
+                            close_only = true;
                         }
-                        if ui.button("Save UltraStar File").clicked() {
-                            self.state = PlaybackState::Initialized;
-                            self.finish_modal = None;
-                            self.save_output_dialog();
+                        if ui.button("Re-tap This Pass").clicked() {
+                            filter_to_retap = Some(finished_filter);
+                        }
+                        if ui.button("Save Anyway…").clicked() {
+                            save_now = true;
+                        }
+                    });
+                }
+                FinishModal::SongComplete {
+                    duet,
+                    finished_filter,
+                } => {
+                    if let Some(progress) = duet {
+                        ui.label("All duet tracks are tapped!");
+                        ui.add_space(4.0);
+                        render_duet_summary(ui, progress, &self.singer_p1, &self.singer_p2);
+                    } else {
+                        ui.label("Congratulations! You successfully tapped this song.");
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(egui::RichText::new("Save UltraStar File").strong())
+                            .clicked()
+                        {
+                            save_now = true;
+                        }
+                        if duet.is_some() && finished_filter != Filter::All
+                            && ui.button("Re-tap This Pass").clicked()
+                        {
+                            filter_to_retap = Some(finished_filter);
+                        }
+                        let reset_lbl = if duet.is_some() {
+                            "Reset All"
+                        } else {
+                            "Try Again (Reset)"
+                        };
+                        if ui.button(reset_lbl).clicked() {
+                            reset_all = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close_only = true;
                         }
                     });
                 }
             });
+
+            if let Some(next_filter) = next_filter_to_prepare {
+                self.prepare_filter_pass(next_filter);
+            } else if let Some(filter) = filter_to_retap {
+                self.reset_filter_pass(filter);
+            } else if save_now {
+                self.state = PlaybackState::Initialized;
+                self.finish_modal = None;
+                self.save_output_dialog();
+            } else if reset_all {
+                self.finish_modal = None;
+                self.reset_tapping();
+            } else if close_only {
+                self.state = PlaybackState::Initialized;
+                self.finish_modal = None;
+            }
         }
 
         if self.confirm_close_modal {

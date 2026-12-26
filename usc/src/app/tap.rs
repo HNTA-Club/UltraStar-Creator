@@ -21,7 +21,7 @@ pub(super) struct TapActions {
     pub(super) save: bool,
 }
 
-const fn filter_label(filter: Filter) -> &'static str {
+pub(super) const fn filter_label(filter: Filter) -> &'static str {
     match filter {
         Filter::All => "All Singers",
         Filter::P1AndBoth => "P1 + Both",

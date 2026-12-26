@@ -30,7 +30,7 @@ use crate::song::{
     Header, ParsedSong, decode_txt_bytes, is_ultrastar_txt, parse as parse_ultrastar_txt, render,
 };
 use crate::stems::default_songs_dir;
-use crate::tapping::{Filter, Note, Session};
+use crate::tapping::{DuetProgress, Filter, Note, Session};
 use artwork::PendingDroppedImage;
 #[cfg(test)]
 use artwork::format_artwork_label;
@@ -889,6 +889,60 @@ impl UscApp {
         self.status = "Stopped.".into();
     }
 
+    pub(super) fn prepare_filter_pass(&mut self, next_filter: Filter) {
+        self.filter = next_filter;
+        self.finish_modal = None;
+        if self.audio_path.is_some() {
+            self.state = PlaybackState::Initialized;
+        }
+        let syls = syllables(&clean(&self.lyrics_text), self.is_duet);
+        if !syls.is_empty() {
+            self.session = Some(Session::new(syls, next_filter, self.kept_notes.clone()));
+        } else {
+            self.session = None;
+        }
+        self.refresh_output();
+        self.status = format!(
+            "Ready to tap {}. Press Play ({MOD_LABEL}+P) when ready.",
+            tap::filter_label(next_filter)
+        );
+    }
+
+    pub(super) fn reset_filter_pass(&mut self, filter: Filter) {
+        if let Ok(engine) = &mut self.audio {
+            engine.stop();
+        }
+        self.mouse_tapping = false;
+        self.finish_modal = None;
+        let syls = syllables(&clean(&self.lyrics_text), self.is_duet);
+        self.kept_notes.retain(|n| {
+            syls.get(n.syllable)
+                .is_some_and(|s| !filter.includes(s.role))
+        });
+        self.dirty = !self.kept_notes.is_empty();
+        self.filter = filter;
+        if !syls.is_empty() {
+            self.session = Some(Session::new(syls, filter, self.kept_notes.clone()));
+        } else {
+            self.session = None;
+        }
+        if self.audio_path.is_some() {
+            self.state = PlaybackState::Initialized;
+            self.preview_state = if self.audio.is_ok() {
+                PreviewState::Stopped
+            } else {
+                PreviewState::Unavailable
+            };
+        } else {
+            self.state = PlaybackState::NoSong;
+        }
+        self.refresh_output();
+        self.status = format!(
+            "Cleared {} pass. Press Play ({MOD_LABEL}+P) to re-tap.",
+            tap::filter_label(filter)
+        );
+    }
+
     fn reset_tapping(&mut self) {
         if let Ok(engine) = &mut self.audio {
             engine.stop();
@@ -943,19 +997,12 @@ impl UscApp {
         self.refresh_output();
 
         if finished {
-            let (total_tapped, total_syls) = self
+            let progress = self
                 .session
                 .as_ref()
-                .map_or((0, 0), |s| (s.notes().len(), s.syllables().len()));
+                .map_or_else(DuetProgress::default, Session::duet_progress);
             self.stop_tapping();
-            if self.is_duet && total_tapped < total_syls {
-                self.finish_modal = Some(FinishModal::DuetPass {
-                    tapped: total_tapped,
-                    total: total_syls,
-                });
-            } else {
-                self.finish_modal = Some(FinishModal::SongComplete);
-            }
+            self.finish_modal = Some(choose_finish_modal(self.is_duet, progress, self.filter));
         }
     }
 
@@ -1682,6 +1729,34 @@ pub(super) fn format_time(seconds: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
+fn choose_finish_modal(
+    is_duet: bool,
+    progress: DuetProgress,
+    finished_filter: Filter,
+) -> FinishModal {
+    if !is_duet {
+        FinishModal::SongComplete {
+            duet: None,
+            finished_filter,
+        }
+    } else if progress.has_untapped() {
+        FinishModal::DuetPass {
+            progress,
+            finished_filter,
+        }
+    } else if progress.p1_track_empty() || progress.p2_track_empty() {
+        FinishModal::DuetMissingTrack {
+            progress,
+            finished_filter,
+        }
+    } else {
+        FinishModal::SongComplete {
+            duet: Some(progress),
+            finished_filter,
+        }
+    }
+}
+
 pub(super) fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| match c {
@@ -1834,5 +1909,64 @@ mod tests {
         );
         assert_eq!(parsed.get("empty_key").map(String::as_str), Some(""));
         assert_eq!(parsed.get("stripped").map(String::as_str), Some("ab"));
+    }
+
+    #[test]
+    fn choose_finish_modal_handles_unmapped_and_missing_duet_tracks() {
+        let partial = DuetProgress {
+            p1_tapped: 4,
+            p1_total: 4,
+            p2_tapped: 0,
+            p2_total: 3,
+            both_tapped: 0,
+            both_total: 2,
+        };
+        assert_eq!(
+            choose_finish_modal(true, partial, Filter::P1Only),
+            FinishModal::DuetPass {
+                progress: partial,
+                finished_filter: Filter::P1Only,
+            }
+        );
+
+        let missing_p2 = DuetProgress {
+            p1_tapped: 4,
+            p1_total: 4,
+            p2_tapped: 0,
+            p2_total: 0,
+            both_tapped: 0,
+            both_total: 0,
+        };
+        assert_eq!(
+            choose_finish_modal(true, missing_p2, Filter::P1Only),
+            FinishModal::DuetMissingTrack {
+                progress: missing_p2,
+                finished_filter: Filter::P1Only,
+            }
+        );
+
+        let complete_duet = DuetProgress {
+            p1_tapped: 4,
+            p1_total: 4,
+            p2_tapped: 3,
+            p2_total: 3,
+            both_tapped: 2,
+            both_total: 2,
+        };
+        assert_eq!(
+            choose_finish_modal(true, complete_duet, Filter::P2AndBoth),
+            FinishModal::SongComplete {
+                duet: Some(complete_duet),
+                finished_filter: Filter::P2AndBoth,
+            }
+        );
+
+        assert_eq!(
+            choose_finish_modal(false, DuetProgress::default(), Filter::All),
+            FinishModal::SongComplete {
+                duet: None,
+                finished_filter: Filter::All,
+            }
+        );
     }
 }
