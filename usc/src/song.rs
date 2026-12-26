@@ -37,21 +37,24 @@ pub fn decode_txt_bytes(bytes: &[u8]) -> String {
         'ž', 'Ÿ',
     ];
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let raw = match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_owned(),
-        Err(_) => bytes
-            .iter()
-            .map(|&b| match b {
-                0x80..=0x9F => CP1252_HIGH[usize::from(b - 0x80)],
-                other => other as char,
-            })
-            .collect(),
-    };
-    if let Some(stripped) = raw.strip_prefix('\u{feff}') {
-        stripped.to_owned()
-    } else {
-        raw
-    }
+    let raw = std::str::from_utf8(bytes).map_or_else(
+        |_| {
+            bytes
+                .iter()
+                .map(|&b| match b {
+                    0x80..=0x9F => CP1252_HIGH
+                        .get(usize::from(b - 0x80))
+                        .copied()
+                        .unwrap_or(b as char),
+                    other => other as char,
+                })
+                .collect()
+        },
+        str::to_owned,
+    );
+    raw.strip_prefix('\u{feff}')
+        .map(str::to_owned)
+        .unwrap_or(raw)
 }
 
 /// Returns `true` when `content` looks like an UltraStar `.txt` song file
@@ -79,7 +82,7 @@ pub fn is_ultrastar_txt(content: &str) -> bool {
             continue;
         }
         saw_header = true;
-        let Some((key, _)) = trimmed[1..].split_once(':') else {
+        let Some((key, _)) = trimmed.strip_prefix('#').and_then(|s| s.split_once(':')) else {
             continue;
         };
         let key_upper = key.trim().to_ascii_uppercase();
@@ -108,34 +111,34 @@ fn parse_note_line(line: &str) -> Option<(i64, i64, &str)> {
     }
     let bytes = line.as_bytes();
     let mut idx = first.len_utf8();
-    if idx >= bytes.len() || !matches!(bytes[idx], b' ' | b'\t') {
+    if !matches!(bytes.get(idx), Some(b' ' | b'\t')) {
         return None;
     }
 
     let mut nums = [0i64; 3];
     for slot in &mut nums {
-        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+        while matches!(bytes.get(idx), Some(b' ' | b'\t')) {
             idx += 1;
         }
         let start = idx;
-        if idx < bytes.len() && bytes[idx] == b'-' {
+        if bytes.get(idx) == Some(&b'-') {
             idx += 1;
         }
         let digits_start = idx;
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
             idx += 1;
         }
         if idx == digits_start {
             return None;
         }
-        *slot = line[start..idx].parse::<i64>().ok()?;
+        *slot = line.get(start..idx)?.parse::<i64>().ok()?;
     }
 
     // Strip at most ONE space separator after pitch (preserve leading space in lyric).
-    if idx < bytes.len() && bytes[idx] == b' ' {
+    if bytes.get(idx) == Some(&b' ') {
         idx += 1;
     }
-    Some((nums[0], nums[1], &line[idx..]))
+    Some((nums[0], nums[1], line.get(idx..)?))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,8 +203,10 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
             }
             let notes = std::mem::take(cur_notes);
             let joined = join_line_notes(&notes, split_char);
-            if !joined.is_empty() {
-                let first_start_beat = notes[0].start_beat;
+            if !joined.is_empty()
+                && let Some(first_note) = notes.first()
+            {
+                let first_start_beat = first_note.start_beat;
                 raw_lines.push(RawLine {
                     track,
                     first_start_beat,
@@ -293,8 +298,8 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
                     .split_whitespace()
                     .filter_map(|tok| tok.parse::<i64>().ok())
                     .collect();
-                if ints.len() >= 2 {
-                    beat_offset = beat_offset.saturating_add(ints[1]);
+                if let Some(&b2) = ints.get(1) {
+                    beat_offset = beat_offset.saturating_add(b2);
                 } else if let Some(&b1) = ints.first() {
                     beat_offset = beat_offset.saturating_add(b1);
                 }
@@ -337,13 +342,15 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
         let mut p2_matched = vec![false; p2_lines.len()];
         for l1 in p1_lines {
             let match_idx = p2_lines.iter().enumerate().find_map(|(idx, l2)| {
-                (!p2_matched[idx]
+                (!p2_matched.get(idx).copied().unwrap_or(true)
                     && l2.first_start_beat == l1.first_start_beat
                     && l2.text == l1.text)
                     .then_some(idx)
             });
             if let Some(idx) = match_idx {
-                p2_matched[idx] = true;
+                if let Some(flag) = p2_matched.get_mut(idx) {
+                    *flag = true;
+                }
                 ordered.push(OrderedLine {
                     role: Role::Both,
                     first_start_beat: l1.first_start_beat,
@@ -360,7 +367,7 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
             }
         }
         for (idx, l2) in p2_lines.into_iter().enumerate() {
-            if !p2_matched[idx] {
+            if !p2_matched.get(idx).copied().unwrap_or(true) {
                 ordered.push(OrderedLine {
                     role: Role::P2,
                     first_start_beat: l2.first_start_beat,
@@ -438,7 +445,7 @@ pub fn parse(content: &str, split_char: char) -> Result<ParsedSong, String> {
                 }
                 notes.push(Note {
                     syllable: syl_idx,
-                    start_ms: start_ms + (k as f64) * slice_ms,
+                    start_ms: (k as f64).mul_add(slice_ms, start_ms),
                     dur_ms: slice_ms,
                 });
                 syl_idx += 1;
@@ -591,30 +598,38 @@ fn render_track(
     }
 
     track.sort_by_key(|rn| rn.syllable_idx);
-    let break_between = |a: usize, b: usize| (a..b).any(|idx| syllables[idx].line_end);
+    let break_between = |a: usize, b: usize| {
+        syllables
+            .iter()
+            .take(b)
+            .skip(a)
+            .any(|syllable| syllable.line_end)
+    };
 
-    for i in 1..track.len() {
-        let need_break = break_between(track[i - 1].syllable_idx, track[i].syllable_idx);
-        let min_start = track[i - 1]
-            .start
-            .saturating_add(if need_break { 2 } else { 1 });
-        if track[i].start < min_start {
-            track[i].start = min_start;
-        }
-        let max_prev_end = track[i]
-            .start
-            .saturating_sub(if need_break { 1 } else { 0 });
-        if track[i - 1].start.saturating_add(track[i - 1].len) > max_prev_end {
-            track[i - 1].len = max_prev_end.saturating_sub(track[i - 1].start).max(1);
+    let mut notes = track.iter_mut();
+    if let Some(mut prev) = notes.next() {
+        for current in notes {
+            let need_break = break_between(prev.syllable_idx, current.syllable_idx);
+            let min_start = prev.start.saturating_add(if need_break { 2 } else { 1 });
+            if current.start < min_start {
+                current.start = min_start;
+            }
+            let max_prev_end = current.start.saturating_sub(if need_break { 1 } else { 0 });
+            if prev.start.saturating_add(prev.len) > max_prev_end {
+                prev.len = max_prev_end.saturating_sub(prev.start).max(1);
+            }
+            prev = current;
         }
     }
 
-    for i in 0..track.len() {
-        let rn = &track[i];
+    let mut notes = track.iter().peekable();
+    while let Some(rn) = notes.next() {
         lines.push(format!(": {} {} 0 {}", rn.start, rn.len, rn.text));
-        if i + 1 < track.len() && break_between(rn.syllable_idx, track[i + 1].syllable_idx) {
+        if let Some(next) = notes.peek()
+            && break_between(rn.syllable_idx, next.syllable_idx)
+        {
             let prev_end = rn.start.saturating_add(rn.len);
-            let next_start = track[i + 1].start;
+            let next_start = next.start;
             let mid = prev_end.saturating_add(next_start.saturating_sub(prev_end) / 2);
             let break_beat = if prev_end <= next_start {
                 mid.clamp(prev_end, next_start)
@@ -714,6 +729,19 @@ mod tests {
         let syl = [s("a", Solo, false), s("b", Solo, false)];
         let out = render(&h(), &syl, &[n(1, 1000.0, 100.0), n(0, 2000.0, 100.0)]);
         assert!(out.ends_with("#GAP:1000\n: 20 1 0 a\n: 21 2 0 b\nE\n"));
+    }
+
+    #[test]
+    fn duplicate_and_invalid_syllable_indices() {
+        let syl = [s("a", Solo, true), s("b", Solo, false)];
+        let notes = [
+            n(0, 1000.0, 100.0),
+            n(0, 1000.0, 100.0),
+            n(2, 1000.0, 100.0),
+            n(1, 1000.0, 100.0),
+        ];
+        let out = render(&h(), &syl, &notes);
+        assert!(out.ends_with(": 0 1 0 a\n: 1 1 0 a\n- 2\n: 3 2 0 b\nE\n"));
     }
 
     #[test]

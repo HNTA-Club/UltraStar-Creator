@@ -34,7 +34,7 @@ use crate::tapping::{DuetProgress, Filter, Note, Session};
 use artwork::PendingDroppedImage;
 #[cfg(test)]
 use artwork::format_artwork_label;
-pub(crate) use artwork::{artwork_slot_widget, ctx_has_hovered_files, help_icon};
+use artwork::{artwork_slot_widget, ctx_has_hovered_files, help_icon};
 use modals::{FinishModal, FirstRunModal};
 use prepare_media::StemsModalState;
 
@@ -467,11 +467,10 @@ impl UscApp {
             } else {
                 p2
             };
-            self.filter = Filter::All;
         } else {
             self.is_duet = false;
-            self.filter = Filter::All;
         }
+        self.filter = Filter::All;
 
         self.lyrics_text = parsed.lyrics_text;
         if self.header.language.trim().is_empty()
@@ -987,13 +986,11 @@ impl UscApp {
             return;
         };
         let t_ms = engine.position_ms();
-        let finished = if let Some(session) = &mut self.session {
+        let finished = self.session.as_mut().is_some_and(|session| {
             let done = session.release(t_ms);
             self.dirty = true;
             done
-        } else {
-            false
-        };
+        });
         self.refresh_output();
 
         if finished {
@@ -1729,7 +1726,7 @@ pub(super) fn format_time(seconds: f64) -> String {
     format!("{}:{:02}", total / 60, total % 60)
 }
 
-fn choose_finish_modal(
+const fn choose_finish_modal(
     is_duet: bool,
     progress: DuetProgress,
     finished_filter: Filter,
@@ -1806,35 +1803,35 @@ mod tests {
             sample,
             &RomajiConfig {
                 split_char: '+',
-                ..base_cfg.clone()
+                ..base_cfg
             },
         );
         let double = convert_text_with_romaji(
             sample,
             &RomajiConfig {
                 long_vowels: LongVowelMode::Double,
-                ..base_cfg.clone()
+                ..base_cfg
             },
         );
         let macron = convert_text_with_romaji(
             sample,
             &RomajiConfig {
                 long_vowels: LongVowelMode::Macron,
-                ..base_cfg.clone()
+                ..base_cfg
             },
         );
         let standalone_n = convert_text_with_romaji(
             sample,
             &RomajiConfig {
                 hatsuon: HatsuonMode::Standalone,
-                ..base_cfg.clone()
+                ..base_cfg
             },
         );
         let no_merge = convert_text_with_romaji(
             sample,
             &RomajiConfig {
                 merge_diphthongs: false,
-                ..base_cfg.clone()
+                ..base_cfg
             },
         );
         let strict = convert_text_with_romaji(

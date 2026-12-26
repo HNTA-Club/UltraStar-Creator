@@ -229,10 +229,13 @@ pub fn find_ultrastar_txt_in_dir(dir: &Path, master_audio: Option<&Path>) -> Opt
                 if bytes.len() < trim {
                     break;
                 }
-                let candidate = &bytes[..bytes.len() - trim];
+                let Some(candidate) = bytes.get(..bytes.len() - trim) else {
+                    break;
+                };
                 match std::str::from_utf8(candidate) {
                     Ok(_) => {
-                        bytes.truncate(candidate.len());
+                        let new_len = candidate.len();
+                        bytes.truncate(new_len);
                         break;
                     }
                     Err(e) if e.error_len().is_some() => break,

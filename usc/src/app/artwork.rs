@@ -15,7 +15,7 @@ pub(super) struct StagedArtwork {
     pub(super) label: String,
 }
 
-pub(crate) fn help_icon(ui: &mut egui::Ui, tip: &str) {
+pub(super) fn help_icon(ui: &mut egui::Ui, tip: &str) {
     let resp = ui
         .add(
             egui::Label::new(egui::RichText::new("(?)").small().weak())
@@ -31,15 +31,18 @@ pub(crate) fn help_icon(ui: &mut egui::Ui, tip: &str) {
     }
 }
 
-pub(crate) fn ctx_has_hovered_files(ctx: &egui::Context) -> bool {
+pub(super) fn ctx_has_hovered_files(ctx: &egui::Context) -> bool {
     ctx.input(|i| !i.raw.hovered_files.is_empty())
 }
 
-pub(crate) fn format_artwork_label(name_hint: Option<&str>, width: u32, height: u32) -> String {
-    match name_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => format!("{name} ({width}×{height})"),
-        None => format!("{width}×{height}"),
-    }
+pub(super) fn format_artwork_label(name_hint: Option<&str>, width: u32, height: u32) -> String {
+    name_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || format!("{width}×{height}"),
+            |name| format!("{name} ({width}×{height})"),
+        )
 }
 
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -51,7 +54,7 @@ fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 #[expect(clippy::too_many_arguments, reason = "immediate-mode egui panel state")]
-pub(crate) fn artwork_slot_widget(
+pub(super) fn artwork_slot_widget(
     ui: &mut egui::Ui,
     id_salt: &str,
     title: &str,
@@ -253,7 +256,7 @@ impl UscApp {
         if matches!(self.state, PlaybackState::Playing | PlaybackState::Paused) {
             return;
         }
-        let drop_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()));
+        let drop_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
         let explicit_slot = drop_pos.and_then(|pos| {
             if self.cover_drop_rect.is_some_and(|r| r.contains(pos)) {
                 Some(ImageSlot::Cover)
@@ -304,15 +307,15 @@ impl UscApp {
         explicit_slot: Option<ImageSlot>,
     ) {
         if self.stems_modal.open {
-            let slot = if let Some(s) = explicit_slot {
-                s
-            } else if let Some((w, h)) = image_dimensions(&bytes)
-                && !is_near_square(w, h)
-            {
-                ImageSlot::Background
-            } else {
-                ImageSlot::Cover
-            };
+            let slot = explicit_slot.unwrap_or_else(|| {
+                if let Some((w, h)) = image_dimensions(&bytes)
+                    && !is_near_square(w, h)
+                {
+                    ImageSlot::Background
+                } else {
+                    ImageSlot::Cover
+                }
+            });
             self.stage_artwork(bytes, name_hint, slot);
         } else if let Some(slot) = explicit_slot {
             self.save_dropped_image(&bytes, slot);

@@ -196,10 +196,10 @@ pub(super) fn show(
     ui.add_space(4.0);
 
     ui.horizontal_wrapped(|ui| {
-        let btn_label = match stems_progress {
-            Some(frac) => format!("Preparing Media… ({:.0}%)", frac.clamp(0.0, 1.0) * 100.0),
-            None => "Prepare Media…".to_string(),
-        };
+        let btn_label = stems_progress.map_or_else(
+            || "Prepare Media…".to_string(),
+            |frac| format!("Preparing Media… ({:.0}%)", frac.clamp(0.0, 1.0) * 100.0),
+        );
         if ui
             .add_enabled(
                 !locked,

@@ -1,7 +1,7 @@
 name: Rust
 on:
   push:
-    branches: ['**']
+    branches: [master, develop]
     paths: ['usc/**', 'syllabification/**', 'setup/**', '.github/workflows/rust.yml']
   pull_request:
     paths: ['usc/**', 'syllabification/**', 'setup/**', '.github/workflows/rust.yml']

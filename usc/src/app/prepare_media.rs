@@ -994,20 +994,25 @@ impl UscApp {
             }
             self.stems_modal.open = false;
             self.refresh_output();
-            self.status = if let Some(msg) = txt_status {
-                if saved_art.is_empty() {
-                    msg
-                } else {
-                    format!("{msg} (saved {})", saved_art.join(" & "))
-                }
-            } else if saved_art.is_empty() {
-                "Opened existing song folder.".into()
-            } else {
-                format!(
-                    "Opened existing song folder (saved {}).",
-                    saved_art.join(" & ")
-                )
-            };
+            self.status = txt_status.map_or_else(
+                || {
+                    if saved_art.is_empty() {
+                        "Opened existing song folder.".into()
+                    } else {
+                        format!(
+                            "Opened existing song folder (saved {}).",
+                            saved_art.join(" & ")
+                        )
+                    }
+                },
+                |msg| {
+                    if saved_art.is_empty() {
+                        msg
+                    } else {
+                        format!("{msg} (saved {})", saved_art.join(" & "))
+                    }
+                },
+            );
         } else if stop_clicked {
             self.cancel_stems_processing();
         } else if setup_clicked {
