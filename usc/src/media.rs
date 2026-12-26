@@ -90,6 +90,104 @@ pub fn detect_language(text: &str) -> Option<&'static str> {
     }
 }
 
+pub fn find_master_audio_in_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+
+    let mut audios: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_audio = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp3" | "ogg" | "m4a"));
+        if is_audio {
+            audios.push(path);
+        }
+    }
+
+    if audios.is_empty() {
+        return None;
+    }
+
+    audios.sort_by(|a, b| {
+        let an = a.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        an.to_ascii_lowercase()
+            .cmp(&bn.to_ascii_lowercase())
+            .then_with(|| an.cmp(bn))
+    });
+
+    const STEM_PATTERNS: &[&str] = &[
+        "[vocals]",
+        "[instrumental]",
+        "[voc]",
+        "[inst]",
+        "vocals",
+        "instrumental",
+        "acapella",
+        "accapella",
+        "karaoke",
+        "_inst",
+        "-inst",
+        "vocal",
+        "vox",
+    ];
+    let non_stems: Vec<&PathBuf> = audios
+        .iter()
+        .filter(|p| {
+            let lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            !STEM_PATTERNS.iter().any(|pat| lower.contains(pat))
+        })
+        .collect();
+
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_mp3 = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
+    };
+
+    if !non_stems.is_empty() {
+        if let Some(found) = non_stems.iter().copied().find(|p| {
+            is_mp3(p)
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.to_ascii_lowercase() == dir_name)
+        }) {
+            return Some(found.clone());
+        }
+        if let Some(found) = non_stems.iter().copied().find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase() == dir_name)
+        }) {
+            return Some(found.clone());
+        }
+        if let Some(found) = non_stems.iter().copied().find(|p| is_mp3(p)) {
+            return Some(found.clone());
+        }
+        return non_stems.first().map(|p| (*p).clone());
+    }
+
+    audios.into_iter().next()
+}
+
 pub fn scan_folder(audio_path: &Path) -> FolderMedia {
     let mut media = FolderMedia::default();
     let Some(dir) = audio_path.parent() else {
@@ -209,11 +307,24 @@ pub fn dictionaries_dir() -> Option<PathBuf> {
         }
         candidates.push(exe_dir.to_path_buf());
         candidates.push(exe_dir.join("syllabification"));
+        candidates.push(exe_dir.join("../../../syllabification"));
     }
     candidates.push(PathBuf::from("syllabification"));
+    candidates.push(PathBuf::from("../syllabification"));
 
     candidates.into_iter().find(|dir| has_txt_dictionary(dir))
 }
+
+const KNOWN_DICTIONARIES: &[&str] = &[
+    "English.txt",
+    "French.txt",
+    "German.txt",
+    "Italian.txt",
+    "Polish.txt",
+    "Portuguese.txt",
+    "Spanish.txt",
+    "Swedish.txt",
+];
 
 fn has_txt_dictionary(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -222,9 +333,9 @@ fn has_txt_dictionary(dir: &Path) -> bool {
     entries.flatten().any(|e| {
         let p = e.path();
         p.is_file()
-            && p.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| KNOWN_DICTIONARIES.iter().any(|d| d.eq_ignore_ascii_case(name)))
     })
 }
 
@@ -491,5 +602,44 @@ mod tests {
         assert_eq!(name, "YOASOBI - Idol [CO].jpg");
         assert_eq!((w, h), (4, 4));
         assert!(dir.path().join(&name).is_file());
+    }
+
+    #[test]
+    fn has_txt_dictionary_ignores_unrelated_txt_files() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("changes.txt"), b"notes").unwrap();
+        assert!(!has_txt_dictionary(dir.path()));
+
+        fs::write(dir.path().join("English.txt"), "no•thing").unwrap();
+        assert!(has_txt_dictionary(dir.path()));
+    }
+
+    #[test]
+    fn find_master_audio_in_dir_skips_stems_and_prefers_folder_match() {
+        let tmp = TempDir::new().unwrap();
+        let song_dir = tmp.path().join("YOASOBI - Idol");
+        fs::create_dir_all(&song_dir).unwrap();
+        assert_eq!(find_master_audio_in_dir(&song_dir), None);
+
+        for name in [
+            "YOASOBI - Idol [Instrumental].mp3",
+            "YOASOBI - Idol [Vocals].mp3",
+            "YOASOBI - Idol_muted.mp4",
+            "alt.ogg",
+            "YOASOBI - Idol.mp3",
+        ] {
+            fs::write(song_dir.join(name), b"").unwrap();
+        }
+        assert_eq!(
+            find_master_audio_in_dir(&song_dir),
+            Some(song_dir.join("YOASOBI - Idol.mp3"))
+        );
+
+        let other = tmp.path().join("Different Name");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("song [Vocals].mp3"), b"").unwrap();
+        fs::write(other.join("track.m4a"), b"").unwrap();
+        fs::write(other.join("mix.mp3"), b"").unwrap();
+        assert_eq!(find_master_audio_in_dir(&other), Some(other.join("mix.mp3")));
     }
 }
