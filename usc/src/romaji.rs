@@ -669,32 +669,70 @@ fn merge_mora_diphthongs(morae: Vec<String>) -> Vec<String> {
 
 const fn lower_romaji_char(c: char) -> char {
     match c {
-        'Ā' => 'ā',
-        'Ī' => 'ī',
-        'Ū' => 'ū',
-        'Ē' => 'ē',
-        'Ō' => 'ō',
+        'Ā' | 'Â' | 'â' => 'ā',
+        'Ī' | 'Î' | 'î' => 'ī',
+        'Ū' | 'Û' | 'û' => 'ū',
+        'Ē' | 'Ê' | 'ê' => 'ē',
+        'Ō' | 'Ô' | 'ô' => 'ō',
         other => other.to_ascii_lowercase(),
     }
 }
 
 const fn is_romaji_letter(c: char) -> bool {
-    c.is_ascii_alphabetic() || matches!(c, 'ā' | 'ī' | 'ū' | 'ē' | 'ō' | 'Ā' | 'Ī' | 'Ū' | 'Ē' | 'Ō')
+    c.is_ascii_alphabetic()
+        || matches!(
+            c,
+            'ā' | 'ī'
+                | 'ū'
+                | 'ē'
+                | 'ō'
+                | 'Ā'
+                | 'Ī'
+                | 'Ū'
+                | 'Ē'
+                | 'Ō'
+                | 'â'
+                | 'î'
+                | 'û'
+                | 'ê'
+                | 'ô'
+                | 'Â'
+                | 'Î'
+                | 'Û'
+                | 'Ê'
+                | 'Ô'
+        )
 }
 
 const fn base_vowel_preserving_case(c: char) -> Option<char> {
     match c {
-        'ā' => Some('a'),
-        'ī' => Some('i'),
-        'ū' => Some('u'),
-        'ē' => Some('e'),
-        'ō' => Some('o'),
-        'Ā' => Some('A'),
-        'Ī' => Some('I'),
-        'Ū' => Some('U'),
-        'Ē' => Some('E'),
-        'Ō' => Some('O'),
+        'ā' | 'â' => Some('a'),
+        'ī' | 'î' => Some('i'),
+        'ū' | 'û' => Some('u'),
+        'ē' | 'ê' => Some('e'),
+        'ō' | 'ô' => Some('o'),
+        'Ā' | 'Â' => Some('A'),
+        'Ī' | 'Î' => Some('I'),
+        'Ū' | 'Û' => Some('U'),
+        'Ē' | 'Ê' => Some('E'),
+        'Ō' | 'Ô' => Some('O'),
         _ => None,
+    }
+}
+
+const fn macron_preserving_case(base_v: char) -> char {
+    match base_v {
+        'a' => 'ā',
+        'i' => 'ī',
+        'u' => 'ū',
+        'e' => 'ē',
+        'o' => 'ō',
+        'A' => 'Ā',
+        'I' => 'Ī',
+        'U' => 'Ū',
+        'E' => 'Ē',
+        'O' => 'Ō',
+        other => other,
     }
 }
 
@@ -730,7 +768,7 @@ fn match_hepburn_onset(slice: &[char]) -> Option<usize> {
         if slice.len() > 3
             && slice[2] == 'y'
             && is_lower_vowel(slice[3])
-            && matches!(slice[3], 'a' | 'u' | 'o')
+            && matches!(slice[3], 'a' | 'u' | 'o' | 'ā' | 'ū' | 'ō')
             && matches!(doubled, 'k' | 'g' | 'p' | 'b' | 'm' | 'r')
         {
             return Some(3);
@@ -826,13 +864,44 @@ pub fn split_romaji_word_to_morae(word: &str, cfg: &RomajiConfig) -> Option<Vec<
 
     let push_mora_slice = |morae: &mut Vec<String>, start: usize, end: usize| {
         let last_orig = orig_chars[end - 1];
-        if cfg.strict_mora
-            && let Some(expanded_v) = base_vowel_preserving_case(last_orig)
-        {
+        if let Some(base_v) = base_vowel_preserving_case(last_orig) {
+            let upper_second = last_orig.is_uppercase()
+                && ((end - start > 1 && orig_chars[start].is_uppercase())
+                    || orig_chars.get(end).is_some_and(|c| c.is_uppercase()));
+            let second_double = if upper_second {
+                base_v.to_ascii_uppercase()
+            } else {
+                base_v.to_ascii_lowercase()
+            };
+            let second_ascii = if matches!(base_v, 'o' | 'O') {
+                if upper_second { 'U' } else { 'u' }
+            } else {
+                second_double
+            };
+
             let mut base: String = orig_chars[start..end - 1].iter().collect();
-            base.push(expanded_v);
-            morae.push(base);
-            morae.push(expanded_v.to_string());
+            if cfg.strict_mora {
+                base.push(base_v);
+                morae.push(base);
+                morae.push(second_double.to_string());
+                return;
+            }
+            match cfg.long_vowels {
+                LongVowelMode::Macron => {
+                    base.push(macron_preserving_case(base_v));
+                    morae.push(base);
+                }
+                LongVowelMode::Double => {
+                    base.push(base_v);
+                    base.push(second_double);
+                    morae.push(base);
+                }
+                LongVowelMode::Ascii => {
+                    base.push(base_v);
+                    morae.push(base);
+                    morae.push(second_ascii.to_string());
+                }
+            }
             return;
         }
         morae.push(orig_chars[start..end].iter().collect());
@@ -1459,14 +1528,43 @@ mod tests {
             }
         }
 
-        // Strict mora expands macron vowels while non-strict preserves them
+        // Strict mora expands macron vowels; non-strict respects long_vowels mode
         let strict = RomajiConfig {
             strict_mora: true,
             ..Default::default()
         };
         assert_eq!(convert_text_with_romaji("tōkyō", &strict), "to•o•kyo•o");
         let default_cfg = RomajiConfig::default();
-        assert_eq!(convert_text_with_romaji("tōkyō", &default_cfg), "tō•kyō");
+        let double_cfg = RomajiConfig {
+            long_vowels: LongVowelMode::Double,
+            ..Default::default()
+        };
+        let macron_cfg = RomajiConfig {
+            long_vowels: LongVowelMode::Macron,
+            ..Default::default()
+        };
+        let no_merge_cfg = RomajiConfig {
+            merge_diphthongs: false,
+            ..Default::default()
+        };
+        assert_eq!(convert_text_with_romaji("tōkyō", &default_cfg), "tou•kyou");
+        assert_eq!(convert_text_with_romaji("tōkyō", &double_cfg), "too•kyoo");
+        assert_eq!(convert_text_with_romaji("tōkyō", &macron_cfg), "tō•kyō");
+        assert_eq!(
+            convert_text_with_romaji("Moshikashite mō hajimekara", &default_cfg),
+            "Mo•shi•ka•shi•te mou ha•ji•me•ka•ra"
+        );
+        assert_eq!(convert_text_with_romaji("Nē", &default_cfg), "Nee");
+        assert_eq!(convert_text_with_romaji("Nē", &double_cfg), "Nee");
+        assert_eq!(convert_text_with_romaji("Nē", &macron_cfg), "Nē");
+        assert_eq!(convert_text_with_romaji("Nē", &no_merge_cfg), "Ne•e");
+        assert_eq!(convert_text_with_romaji("Ōsaka", &default_cfg), "Ou•sa•ka");
+        assert_eq!(convert_text_with_romaji("Ōsaka", &double_cfg), "Oo•sa•ka");
+        assert_eq!(convert_text_with_romaji("Ōsaka", &macron_cfg), "Ō•sa•ka");
+        assert_eq!(convert_text_with_romaji("MŌ", &default_cfg), "MOU");
+        assert_eq!(convert_text_with_romaji("MŌ", &double_cfg), "MOO");
+        assert_eq!(convert_text_with_romaji("mô", &default_cfg), "mou");
+        assert_eq!(convert_text_with_romaji("Nê", &default_cfg), "Nee");
         assert_eq!(convert_text_with_romaji("toukyou", &default_cfg), "tou•kyou");
         assert_eq!(convert_text_with_romaji("konnichiwa", &default_cfg), "kon•ni•chi•wa");
         assert_eq!(convert_text_with_romaji("tenmaku", &default_cfg), "ten•ma•ku");
